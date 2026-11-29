@@ -102,11 +102,11 @@ func skillBundle(docs fs.FS) (skills.Bundle, error) {
 			if !ok {
 				return "", false, nil
 			}
-			data, err := fs.ReadFile(docs, name)
-			if err != nil {
-				return "", false, nil
+			// A miss is unhandled so other bundles can share the prefix.
+			if data, err := fs.ReadFile(docs, name); err == nil {
+				return string(data), true, nil
 			}
-			return string(data), true, nil
+			return "", false, nil
 		},
 	}, nil
 }
