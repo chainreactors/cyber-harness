@@ -232,21 +232,27 @@ func TestConnectionCheckGuardsSecretsAnd403Codes(t *testing.T) {
 		t.Fatalf("cross-kind key preservation check: checks=%v err=%v seenAuth=%q", checks, err, gotAuth)
 	}
 
-	// Changing base_url with an empty key must not send the stored relay key to
-	// the new endpoint.
+	// Changing only base_url keeps the stored key, matching the gateway save
+	// rule, so the check probes with the key that will actually be saved.
 	changedURL := &types.DistributeConfig{}
 	if changedURL.Extensions, err = cfg.ValuesToProto(cfg.Values{
 		"gateway": {"relay": map[string]any{"base_url": server.URL}},
 	}); err != nil {
 		t.Fatal(err)
 	}
+	mu.Lock()
+	status, body = http.StatusOK, `{"query":"ip=\"1.1.1.1\"","supported":false}`
+	mu.Unlock()
 	checks, err = sections.TestConnection(t.Context(), "gateway.relay", changedURL, stored)
 	mu.Lock()
 	gotAuth = seenAuth
 	mu.Unlock()
-	if err != nil || len(checks) != 1 || checks[0].Ok || gotAuth != "" {
-		t.Fatalf("changed base_url leaked stored key: checks=%v err=%v seenAuth=%q", checks, err, gotAuth)
+	if err != nil || len(checks) != 1 || !checks[0].Ok || !strings.Contains(gotAuth, key) {
+		t.Fatalf("changed base_url dropped stored key: checks=%v err=%v seenAuth=%q", checks, err, gotAuth)
 	}
+	mu.Lock()
+	seenAuth = ""
+	mu.Unlock()
 
 	// Invalid metadata and multiple enabled relay instances must fail before probing.
 	for name, gw := range map[string]map[string]any{

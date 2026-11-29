@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -97,14 +96,14 @@ func testConnection(ctx context.Context, in, stored *types.DistributeConfig) []*
 		fields := cfg.CloneDocument(item.fields)
 		delete(fields, "kind")
 		delete(fields, "enabled")
-		// A partial edit keeps the stored key only when the service kind and
-		// endpoint are unchanged, so a changed base_url cannot exfiltrate it.
+		// Match the gateway save rule: an empty key keeps the stored key of
+		// the same kind, whatever base_url is.
 		if previous, _ := cached[name].(map[string]any); previous != nil && (fields["key"] == nil || fields["key"] == "") {
 			previousKind, _ := previous["kind"].(string)
 			if previousKind == "" {
 				previousKind = name
 			}
-			if previousKind == Kind && sameBaseURL(fields["base_url"], previous["base_url"]) {
+			if previousKind == Kind {
 				fields["key"] = previous["key"]
 			}
 		}
@@ -139,24 +138,4 @@ func testConnection(ctx context.Context, in, stored *types.DistributeConfig) []*
 		}))
 	}
 	return checks
-}
-
-func sameBaseURL(next, prev any) bool {
-	n, ok1 := next.(string)
-	p, ok2 := prev.(string)
-	if !ok1 || !ok2 {
-		return false
-	}
-	u1, err1 := url.Parse(strings.TrimRight(strings.TrimSpace(n), "/"))
-	u2, err2 := url.Parse(strings.TrimRight(strings.TrimSpace(p), "/"))
-	if err1 != nil || err2 != nil || u1.Hostname() == "" || u2.Hostname() == "" {
-		return false
-	}
-	return u1.User == nil && u2.User == nil &&
-		strings.EqualFold(u1.Scheme, u2.Scheme) &&
-		strings.EqualFold(u1.Host, u2.Host) &&
-		u1.Path == u2.Path &&
-		u1.RawQuery == u2.RawQuery &&
-		u1.ForceQuery == u2.ForceQuery &&
-		u1.Fragment == u2.Fragment
 }
