@@ -238,6 +238,9 @@ cyber-scan agent -p "检查目标" -i http://target.example
 # DeepSeek（OpenAI-compatible）
 cyber-scan agent --provider openai --base-url https://api.deepseek.com/v1 --api-key "sk-..." --model deepseek-chat
 
+# Morse（OpenAI-compatible）
+cyber-scan agent --provider openai --base-url https://inference.trymorse.ai/v1 --api-key "$MORSE_API_KEY" --model z-ai/glm-5.3-uncensored
+
 # Ollama（OpenAI-compatible；部分部署可使用任意非空 API key）
 cyber-scan agent --provider openai --model llama3 --base-url http://localhost:11434/v1 --api-key local
 
