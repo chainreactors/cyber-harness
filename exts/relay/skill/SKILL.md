@@ -1,6 +1,6 @@
 ---
 name: cyber-relay
-description: Use the host's Cyber Relay gateway through the `relay` command for unified asset search (one DSL), web search and page fetch, hash lookup, captcha solving (image, slider, click, rotate, drag path, reCAPTCHA, hCaptcha, Turnstile), SMS verification numbers and pooled proxy exits. Loaded only when the host configures gateway.relay.
+description: Use the host's Cyber Relay gateway through the `relay` command for unified asset search (one DSL), public web research (search and readable docs for CVEs, advisories, documentation — never target probing), hash lookup, captcha solving (image, slider, click, rotate, drag path, reCAPTCHA, hCaptcha, Turnstile), SMS verification numbers and pooled proxy exits. Loaded only when the host configures gateway.relay.
 ---
 
 # Cyber Relay
@@ -18,7 +18,7 @@ relay search-assets 'domain="example.com" && port=443' --size 20
 
 - The first words after the operation fill its path arguments (an IP, a lease
   id), then its main required field (the query, the hash, the URL).
-- Every other field is a flag named like the API field: `--route-mode fanout`,
+- Every other field is a flag named like the API field: `--include-content`,
   `--strict`, `--cache=false`. Lists are comma separated
   (`--ips 1.2.3.4,5.6.7.0/24`), string maps repeat `--options key=value`.
 - `--body <json|@file>` sends a whole request body; flags override its fields.
@@ -33,7 +33,7 @@ Read only the document for the capability you need:
 | Need | Operations | Read |
 | --- | --- | --- |
 | Assets for a domain / IP / ICP / title / cert | `search-assets`, `explain-search`, `lookup-host` | [asset-search.md](asset-search.md) |
-| Web search, fetch a page as text | `search-web`, `fetch-web-page` | [web.md](web.md) |
+| Public web research (CVEs, advisories, docs, public articles — never target probing) | `search-web`, `fetch-web-page` | [web.md](web.md) |
 | Crack a hash (md5, sha1, ntlm, …) | `lookup-hash` | [hash.md](hash.md) |
 | Solve an image / slider / click / rotate / drag-path puzzle, reCAPTCHA, hCaptcha or Turnstile | `solve-captcha` | [captcha.md](captcha.md) |
 | Receive an SMS verification code | `list-sms-projects`, `acquire-sms-number`, `poll-sms-code`, `release-sms-number`, `list-sms-leases` | [sms.md](sms.md) |

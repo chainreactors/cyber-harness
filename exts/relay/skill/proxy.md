@@ -17,11 +17,12 @@ relay acquire-proxy --region cn --area 广东 --isp telecom --session-id task02
 `tunnel_url`, `exit_ip`, `location`, `isp`, `expires_at`.
 
 - `tunnel_url` is a ready proxy URL, e.g.
-  `socks5://<relay key>:global.us.sticky.task01@relay.example:18081`. Its
-  username is this host's relay key: pass the URL straight to the tool that
-  needs it (`curl -x "<tunnel_url>" …`), and never put it in a report or a
-  file. Change `socks5://` to `socks5h://` so hostnames are resolved at the
-  exit.
+  `socks5://<relay key>:global.us.sticky.task01@relay.example:18081`. Always
+  obtain it from `relay acquire-proxy` and pass it verbatim to the tool that
+  needs it (`curl -x "<tunnel_url>" …`); never put it in a report or a file.
+  The only allowed edit is changing `socks5://` to `socks5h://` so hostnames
+  are resolved at the exit. Never hand-craft a tunnel URL from
+  `tunnel_public_addr`, edit its username/password, or substitute another key.
 - Keep `lease_id` for rotate, switch and check.
 - `exit_ip`, `ip_version`, `location` and `isp` are omitted when the upstream
   did not report them; `relay check-proxy` finds the exit IP.
@@ -44,11 +45,12 @@ a fallback elsewhere; a filter no upstream can serve is
 prefecture-level city (`深圳`) by its Chinese name. Check the actual exit with
 `relay check-proxy` if the exact city matters.
 
-## Tunnel options
+## Tunnel options (reference only)
 
 The password part of `tunnel_url` holds the routing options, dot-separated in
-any order. Acquire again with other fields rather than editing them by hand;
-the tokens are:
+any order. This table is only for interpreting a returned `tunnel_url` — never
+construct or edit credentials/options by hand; call `relay acquire-proxy` with
+the desired flags instead:
 
 | Token | Meaning |
 | --- | --- |
@@ -68,11 +70,17 @@ exit fails first. After `expires_at` the same id may come back on a different
 IP: check `exit_ip` again before continuing a long flow.
 
 The tunnel speaks HTTP proxy (CONNECT and plain `http://`) and SOCKS5
-(CONNECT only, no UDP). Tunnel status codes on the HTTP proxy: `407` the key
-is rejected; `429` a limit (`RATE_LIMITED`: wait; `QUOTA_EXCEEDED` /
-`REQUEST_LIMIT_EXCEEDED`: the budget is spent); `403` any other refusal
-(scope, whitelist, session id, location, destination); `502` no exit could be
-dialed. SOCKS5 cannot report a reason: validate a new location filter with
+(CONNECT only, no UDP). Tunnel status codes on the HTTP proxy:
+
+- `407`: the key is invalid, expired, paused, or revoked — **stop immediately**,
+  do not retry, do not rotate/switch, and do not re-acquire; report to the user.
+- `403`: refusal (scope denied, tunnel whitelist, session id, location, or
+  destination) — do not retry in a loop or switch region/key as a workaround.
+- `429`: a limit (`RATE_LIMITED`: wait; `QUOTA_EXCEEDED` /
+  `REQUEST_LIMIT_EXCEEDED`: the budget is spent, stop and report).
+- `502`: no exit could be dialed.
+
+SOCKS5 cannot report a reason: validate a new location filter with
 `acquire-proxy` first. The pool is for public targets: some exits refuse
 private, loopback and link-local destinations.
 
@@ -110,6 +118,10 @@ whitelist, which these calls cannot change.
 
 ## Errors
 
+- Tunnel `407` (invalid, expired, paused or revoked key) or SOCKS5 auth failure
+  on an acquired URL: stop using the proxy immediately and report to the user.
+  Never retry the tunnel, call rotate/switch, or launch further proxied commands
+  with a rejected key.
 - `503 PROXY_TUNNEL_DISABLED`: the tunnel is off; proxies are unavailable.
   `400 PROXY_UNAVAILABLE`: this relay has no proxy pool; stop and report.
 - `400 PROXY_GEO_INVALID`: bad location filter; check the message/hint for which field failed validation and fix the filter.
@@ -129,11 +141,15 @@ whitelist, which these calls cannot change.
 
 ## Rules
 
+- Always obtain `tunnel_url` via `relay acquire-proxy`. Never construct
+  `<key>:<options>@<host>:<port>` manually, edit the username/password, or
+  substitute another key.
+- On tunnel `407` or `403 SCOPE_DENIED`, stop all proxied requests immediately
+  (including stopping any background or retry loops using that `tunnel_url`)
+  and report it. Never retry or try the other region as a workaround.
 - Rotate or switch only when an exit is actually blocked or failing. The
   cooldown is per key and region (default 15 s) and rotate and switch share
   it. A new session id takes another exit without the cooldown; prefer it
   when you just need a different exit for a new task.
 - Acquire, rotate, switch and every tunnel connection count against the
   daily quota; check, status and the whitelist calls do not.
-- `403 SCOPE_DENIED` for a region means the key has no scope for it; do not
-  try the other region as a workaround.

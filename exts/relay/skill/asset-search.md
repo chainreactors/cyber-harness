@@ -1,15 +1,16 @@
 # Asset search
 
 One DSL queries every asset-search backend behind the relay. Each backend
-translates it internally; the relay fails over between them (or fans out and
-merges) and returns normalized assets. The relay does not say which backend
-answered, and a backend cannot be picked. Run `relay search-assets -h` for every field.
+translates it internally; the relay tries them in the routing group's
+configured order, fails over when one errors, and returns normalized assets.
+The relay does not say which backend answered, and a backend cannot be
+picked. Run `relay search-assets -h` for every field.
 
 ## Unified search — `relay search-assets`
 
 ```bash
 relay search-assets 'domain="example.com" && (port=443 || port=8443)' --size 50
-relay search-assets 'icp="京ICP备12345678号"' --route-mode fanout
+relay search-assets 'icp="京ICP备12345678号"'
 ```
 
 | Field | Default | Notes |
@@ -17,10 +18,13 @@ relay search-assets 'icp="京ICP备12345678号"' --route-mode fanout
 | query (the words) | required | DSL below |
 | `--size` / `--page` | `50` / `1` | Results per page, page from 1. `--size` at most `10000` (the key's own `max_size` may be lower), `--page` at most `100000` |
 | `--group` | `asset_search` | Routing group |
-| `--route-mode` | group default | `rotate` (one backend answers, the next is tried if it fails) or `fanout` (every member that can run the query is queried and the results merged; the key's daily quota for the group is counted once). Another value is `400 INVALID_ROUTE_MODE` |
 | `--strict` | off | Off: a backend without an exact-match operator runs `==` as contains and says so in `warnings`. On: such a backend is skipped |
 | `--format` | `flat` | Extension formats registered on this relay may also return typed `entities`; ask the operator which are enabled. An unknown one is `400 INVALID_FORMAT` |
 | `--cache=false` | cached 24h | Only when freshness matters |
+
+Never pass `--route-mode` (or `route_mode` in `--body`), even though `-h`
+still lists it: the parameter is being retired, and the routing group's
+configured mode decides which backends are queried.
 
 ## DSL
 
@@ -54,9 +58,8 @@ request fails with `400 DSL_UNSUPPORTED_BY_GROUP`.
 
 ## Reading the answer
 
-- Assets are deduplicated by `canonical_key` (`ip:port:protocol`). When
-  several backends return the same service, `domains` / `urls` hold every
-  value seen. Empty fields are omitted.
+- Assets are deduplicated by `canonical_key` (`ip:port:protocol`); `domains`
+  / `urls` hold every value seen for that service. Empty fields are omitted.
 - `protocol` is normalized (`https` for any TLS web service) and `url` carries
   the port when it is not the default one.
 - Always read `warnings` (omitted when there are none): they note approximate
@@ -86,7 +89,7 @@ relay lookup-host 2001:db8::1 --group asset_search
 ```
 
 `<ip>` is one IPv4 or IPv6 address: a CIDR or a hostname is `400 INVALID_IP`.
-Optional `--group`, `--route-mode`, `--format`. The answer has the shape of
+Optional `--group`, `--format`. The answer has the shape of
 `search-assets`. Lookups are not cached and count once against the key's
 daily quota for the group. A key without search or host scope for the group
 gets `403 SCOPE_DENIED`, not an empty result.
