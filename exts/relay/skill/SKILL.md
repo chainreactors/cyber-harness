@@ -18,7 +18,7 @@ relay search-assets 'domain="example.com" && port=443' --size 20
 
 - The first words after the operation fill its path arguments (an IP, a lease
   id), then its main required field (the query, the hash, the URL).
-- Every other field is a flag named like the API field: `--route-mode fanout`,
+- Every other field is a flag named like the API field: `--include-content`,
   `--strict`, `--cache=false`. Lists are comma separated
   (`--ips 1.2.3.4,5.6.7.0/24`), string maps repeat `--options key=value`.
 - `--body <json|@file>` sends a whole request body; flags override its fields.
