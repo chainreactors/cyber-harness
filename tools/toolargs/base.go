@@ -25,6 +25,15 @@ type Base struct {
 func (b *Base) SetWorkDir(dir string) { b.WorkDir = dir }
 func (b *Base) SetProxy(proxy string) { b.Proxy = proxy }
 
+// ExecutionDir returns the directory of one invocation. Command declarations
+// are shared, so WorkDir is only the fallback for executions without one.
+func (b *Base) ExecutionDir(dir string) string {
+	if dir != "" {
+		return dir
+	}
+	return b.WorkDir
+}
+
 func (b *Base) InitLogger(logger telemetry.Logger) {
 	if logger != nil {
 		b.Logger = logger
