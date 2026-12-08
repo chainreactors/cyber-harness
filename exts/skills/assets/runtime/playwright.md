@@ -125,6 +125,7 @@ playwright fill <session> <selector> <value>
 playwright type <session> <selector> <text>
 playwright press <session> <selector> <key>
 playwright hover <session> <selector>
+playwright drag-by <session> <selector> <dx> [dy] [--steps N]   # Press at the element center, move dx/dy CSS pixels in N steps (default 20), release; real mouse events
 playwright select-option <session> <selector> <value>
 playwright check <session> <selector>
 playwright uncheck <session> <selector>
@@ -155,6 +156,7 @@ playwright is-hidden <session> <selector>
 playwright is-checked <session> <selector>
 playwright is-disabled <session> <selector>
 playwright is-enabled <session> <selector>
+playwright bounding-box <session> <selector>   # JSON x/y (viewport), rendered width/height; natural_width/height for <img> and <canvas>
 ```
 
 ### Tab Management (playwright-cli aligned)

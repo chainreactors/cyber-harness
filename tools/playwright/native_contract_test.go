@@ -26,6 +26,8 @@ func TestNativeBrowserContractRejectsForgedReads(t *testing.T) {
 		{[]string{"playwright", "select-option", "s", "select", "current"}, coretool.NativeEffect},
 		{[]string{"playwright", "evaluate", "s", "fetch('/submit',{method:'POST'})"}, coretool.NativeUnsupported},
 		{[]string{"playwright", "click", "s", "button"}, coretool.NativeEffect},
+		{[]string{"playwright", "drag-by", "s", ".slider", "120"}, coretool.NativeEffect},
+		{[]string{"playwright", "bounding-box", "s", "canvas"}, coretool.NativeRead},
 		{[]string{"playwright", "snapshot", "https://example.com"}, coretool.NativeUnsupported},
 	} {
 		got, err := c.NativeContract().Classify(coretool.NativeCall{Name: "bash", Argv: test.argv, Read: true})

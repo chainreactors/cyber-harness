@@ -71,14 +71,14 @@ func (c *Command) nativeAccess(call coretool.NativeCall) (coretool.NativeAccess,
 		if len(args) > 0 {
 			return coretool.NativeEffect, nil
 		}
-	case "snapshot", "get-attribute", "input-value", "inner-text", "is-visible", "is-hidden", "is-enabled", "is-disabled", "is-checked", "title", "url", "requests", "request", "route-list", "tab-list", "wait-for", "wait-for-url", "wait-for-request", "wait-for-response":
+	case "snapshot", "get-attribute", "input-value", "inner-text", "is-visible", "is-hidden", "is-enabled", "is-disabled", "is-checked", "bounding-box", "title", "url", "requests", "request", "route-list", "tab-list", "wait-for", "wait-for-url", "wait-for-request", "wait-for-response":
 		// URL variants navigate. Only existing-session reads are supported.
 		if len(args) > 0 && !strings.Contains(args[0], "://") && !strings.HasPrefix(args[0], "-") {
 			return coretool.NativeRead, nil
 		}
 	case "sessions", "list":
 		return coretool.NativeRead, nil
-	case "open", "click", "fill", "type", "press", "select-option", "check", "uncheck", "hover", "dblclick", "tap", "focus", "blur", "close", "reload", "go-back", "back", "go-forward", "forward", "scroll":
+	case "open", "click", "fill", "type", "press", "select-option", "check", "uncheck", "hover", "drag-by", "dblclick", "tap", "focus", "blur", "close", "reload", "go-back", "back", "go-forward", "forward", "scroll":
 		if len(args) > 0 {
 			return coretool.NativeEffect, nil
 		}
