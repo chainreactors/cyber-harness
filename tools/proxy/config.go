@@ -79,6 +79,13 @@ func (h *Hub) Egress(ctx context.Context) (string, string, func()) {
 	return h.egress(ctx, nil)
 }
 
+// EgressVia is Egress with an upstream dial for this lease only: the call's
+// traffic is still captured, then leaves through dial instead of the hub's
+// global route. Other leases are unaffected.
+func (h *Hub) EgressVia(ctx context.Context, dial proxyclient.Dial) (string, string, func()) {
+	return h.egress(ctx, dial)
+}
+
 func (h *Hub) egress(ctx context.Context, dial proxyclient.Dial) (string, string, func()) {
 	if h == nil {
 		return "", "", func() {}

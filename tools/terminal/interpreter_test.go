@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -252,4 +253,24 @@ func TestInterpreterCloseCancelsCommand(t *testing.T) {
 		t.Fatal("command did not stop")
 	}
 	<-bash.tasks.Done(execution.ID)
+}
+
+func TestInterpreterExportsResolvedShellEnvironment(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh unavailable")
+	}
+	t.Setenv("SHELL_ENV_PROBE", "host")
+	probe := `sh -c 'printf "%s" "${SHELL_ENV_PROBE-unset}"'`
+	bash, _, _ := newAdapterTestBash(t)
+	for _, test := range []struct{ command, output string }{
+		{"unset SHELL_ENV_PROBE; " + probe, "unset"},
+		{"SHELL_ENV_PROBE=reassigned; " + probe, "reassigned"},
+		{"f() { local SHELL_ENV_PROBE=local; " + probe + "; }; f", "local"},
+		{"f() { local SHELL_ENV_PROBE=local; }; f; " + probe, "host"},
+	} {
+		info, output := runAdapterCommand(t, bash, t.Context(), test.command, t.TempDir())
+		if info.ExitStatus() != 0 || output != test.output {
+			t.Fatalf("%q: exit=%d output=%q, want %q", test.command, info.ExitStatus(), output, test.output)
+		}
+	}
 }

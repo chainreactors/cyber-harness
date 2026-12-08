@@ -75,6 +75,9 @@ func (h *Hub) State() *State {
 	return h.state
 }
 
+// Store exposes observations; lifecycle remains owned by Resource.
+func (h *Hub) Store() *FlowStore { return h.store }
+
 // Resource owns a Hub's listener and flow store. Extensions retain the
 // Resource and publish only Hub, whose public API contains no lifecycle
 // operations.

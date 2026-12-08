@@ -50,8 +50,11 @@ type Config struct {
 	// connection. The profile-owned extensions remain loaded across reconnects;
 	// the connection-owned mux only owns registration admission and draining.
 	RegisterNamespaces func(*aop.NamespaceMux) error
-	Logger             telemetry.Logger
-	Dialer             *websocket.Dialer
+	// OpenNamespaces installs host protocols and returns their connection-owned
+	// drain. Cancellation precedes the drain, including on enrollment failure.
+	OpenNamespaces func(*aop.NamespaceMux) (func(), error)
+	Logger         telemetry.Logger
+	Dialer         *websocket.Dialer
 }
 
 // Run connects an Agent-free tool.Executor to the hub and serves until ctx
@@ -156,6 +159,15 @@ func runConnection(ctx context.Context, cfg Config, instanceID string) error {
 	}()
 	namespaces := aop.NewNamespaceMux(connectionCtx)
 	defer func() { _ = namespaces.Close(context.Background()) }()
+	if cfg.OpenNamespaces != nil {
+		closeNamespaces, err := cfg.OpenNamespaces(namespaces)
+		if closeNamespaces != nil {
+			defer func() { cancel(); closeNamespaces() }()
+		}
+		if err != nil {
+			return fmt.Errorf("open tool node namespaces: %w", err)
+		}
+	}
 	if cfg.RegisterNamespaces != nil {
 		if err := cfg.RegisterNamespaces(namespaces); err != nil {
 			return fmt.Errorf("register tool node namespaces: %w", err)

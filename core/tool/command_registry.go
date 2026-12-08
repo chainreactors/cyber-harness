@@ -211,7 +211,7 @@ func (r *CommandRegistry) Run(ctx context.Context, tokens []string, parent *Exec
 	}
 	parent.mu.RLock()
 	child := &Execution{
-		ID: parent.ID, Command: name, Args: args, Dir: parent.Dir, Env: parent.Env,
+		ID: parent.ID, Command: name, Args: args, Dir: parent.Dir, Env: parent.Env, EnvComplete: parent.EnvComplete,
 		Stdin: parent.Stdin, Stdout: parent.Stdout, Stderr: parent.Stderr,
 		Route: parent.Route, OnBackground: parent.OnBackground,
 		manager: parent.manager,

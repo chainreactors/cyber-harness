@@ -86,7 +86,7 @@ func TestPerCallHTTPSRouteUsesConnectToken(t *testing.T) {
 	defer resource.Close(context.Background())
 	hub := resource.Hub
 	count := 0
-	route, _, release := hub.egress(t.Context(), proxyclient.Dial(func(ctx context.Context, network, address string) (net.Conn, error) {
+	route, _, release := hub.EgressVia(t.Context(), proxyclient.Dial(func(ctx context.Context, network, address string) (net.Conn, error) {
 		count++
 		return (&net.Dialer{}).DialContext(ctx, network, address)
 	}))

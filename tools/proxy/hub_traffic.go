@@ -27,6 +27,9 @@ func (h *Hub) ingestFiles(flow Flow, files [2]*os.File) {
 		flow.Operation = &operationpb.Ref{Correlation: operationpb.Correlation_CORRELATION_UNATTRIBUTED}
 	}
 	stored := h.store.addFiles(flow, files)
+	if !toolhooks.FlowCompletedControl.Has(h.hooks) && !toolhooks.FlowCompletedObserved.Has(h.hooks) {
+		return
+	}
 	message := h.store.flowToProto(&stored)
 	ctx := operation.ContextWithInvocation(context.Background(), correlation.Invocation)
 	makeEvent := func() toolhooks.FlowEvent {

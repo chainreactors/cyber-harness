@@ -18,6 +18,9 @@ type Execution struct {
 	Args    []string
 	Dir     string
 	Env     []string
+	// EnvComplete means Env is an already-resolved environment, including
+	// removals. Otherwise Env contains overrides of the host environment.
+	EnvComplete bool
 
 	Stdin  io.Reader
 	Stdout io.Writer
