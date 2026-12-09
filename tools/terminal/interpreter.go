@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sync"
 
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/utils/proc"
@@ -31,6 +32,14 @@ func (t *BashTool) interpreterAttachment(script *syntax.File, execution *coretoo
 		go func() {
 			defer outputWriter.Close()
 			defer input.Close()
+			// An interpreter may return with background handlers still alive.
+			// Close admission, cancel and drain them before output or ownership
+			// is released; an abandoned command cannot outlive this session.
+			runCtx, cancelCommands := context.WithCancel(ctx)
+			defer cancelCommands()
+			var commandMu sync.Mutex
+			var commands sync.WaitGroup
+			active, closed := 0, false
 			stdout := joinedWriter(outputWriter, options.Stdout)
 			stderr := joinedWriter(outputWriter, options.Stderr)
 			runner, err := interp.New(
@@ -39,6 +48,15 @@ func (t *BashTool) interpreterAttachment(script *syntax.File, execution *coretoo
 				interp.StdIO(stdin, stdout, stderr),
 				interp.ExecHandlers(func(_ interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 					return func(callCtx context.Context, argv []string) error {
+						commandMu.Lock()
+						if closed {
+							commandMu.Unlock()
+							return context.Canceled
+						}
+						commands.Add(1)
+						active++
+						commandMu.Unlock()
+						defer func() { commandMu.Lock(); active--; commandMu.Unlock(); commands.Done() }()
 						hc := interp.HandlerCtx(callCtx)
 						id, err := execution.WaitID(callCtx)
 						if err != nil {
@@ -76,7 +94,22 @@ func (t *BashTool) interpreterAttachment(script *syntax.File, execution *coretoo
 				}),
 			)
 			if err == nil {
-				err = runner.Run(ctx, script)
+				err = runScript(runCtx, runner, script)
+			}
+			commandMu.Lock()
+			closed = true
+			abandoned := active > 0
+			commandMu.Unlock()
+			cancelCommands()
+			commands.Wait()
+			if abandoned && ctx.Err() == nil {
+				fmt.Fprintln(stderr, "shell left unfinished background commands; canceled remaining work")
+				err = interp.ExitStatus(125)
+			}
+			// A child operation can surface context.Canceled for its parent's
+			// deadline. Preserve the session's authoritative cancellation cause.
+			if ctx.Err() != nil {
+				err = ctx.Err()
 			}
 			status := 0
 			var exit interp.ExitStatus
@@ -98,6 +131,15 @@ func (t *BashTool) interpreterAttachment(script *syntax.File, execution *coretoo
 			Close: func() error { stop(); return inputWriter.Close() },
 		}, nil
 	})
+}
+
+func runScript(ctx context.Context, runner *interp.Runner, script *syntax.File) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("shell interpreter failed: %v", recovered)
+		}
+	}()
+	return runner.Run(ctx, script)
 }
 
 func exportedShellEnv(env expand.Environ) []string {
