@@ -248,3 +248,97 @@ func TestWireCallCancellationAndStableReconnectIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenNamespacesReceiveUnclaimedCancellationAndDrainAfterCancel(t *testing.T) {
+	r := hosttest.Tools(t, &testTool{started: make(chan struct{})})
+	hostCancels := make(chan string, 1)
+	drained := make(chan bool, 1)
+	release := make(chan struct{})
+	serverErr := make(chan error, 1)
+	var connections atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		conn, err := upgrader.Upgrade(w, request, nil)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		helloEnvelope, _, err := receive(conn, false)
+		if err != nil {
+			return
+		}
+		switch connections.Add(1) {
+		case 1:
+			_ = send(conn, false, aop.Reply(helloEnvelope.Id, aop.NewProtocolError("REJECTED", "enrollment rejected")))
+		case 2:
+			accepted := &aop.ProtocolMessage{Message: &aop.ProtocolMessage_AgentAccepted{AgentAccepted: &aop.AgentAccepted{NodeId: "runner-1"}}}
+			cancel := &aop.ProtocolMessage{Message: &aop.ProtocolMessage_CancelOperation{CancelOperation: &aop.CancelOperation{TargetId: "host-operation"}}}
+			if err := send(conn, false, aop.Reply(helloEnvelope.Id, accepted)); err != nil {
+				serverErr <- err
+				return
+			}
+			if err := send(conn, false, aop.MustWrap("cancel-1", "", cancel)); err != nil {
+				serverErr <- err
+				return
+			}
+			<-release
+		default:
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- toolnode.Run(ctx, toolnode.Config{
+			ServerURL: server.URL, WSPath: "/runner", ID: "runner-1", Version: "test", Executor: r, Logger: telemetry.NopLogger(),
+			OpenNamespaces: func(mux *aop.NamespaceMux) (func(), error) {
+				err := mux.Register(&aop.ProtocolMessage{}, func(_ context.Context, _ *aop.Envelope, message proto.Message, _ aop.SendFunc) error {
+					hostCancels <- message.(*aop.ProtocolMessage).GetCancelOperation().GetTargetId()
+					return nil
+				})
+				return func() { drained <- mux.Context().Err() != nil }, err
+			},
+		})
+	}()
+	awaitDrain := func(phase string) {
+		t.Helper()
+		select {
+		case canceled := <-drained:
+			if !canceled {
+				t.Fatalf("%s: host namespaces drained before cancellation", phase)
+			}
+		case err := <-serverErr:
+			t.Fatal(err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: host namespaces were not drained", phase)
+		}
+	}
+	awaitDrain("rejected enrollment")
+	select {
+	case target := <-hostCancels:
+		if target != "host-operation" {
+			t.Fatalf("host namespace received cancellation for %q", target)
+		}
+	case err := <-serverErr:
+		t.Fatal(err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("unclaimed cancellation did not reach the host namespace")
+	}
+	close(release)
+	awaitDrain("closed connection")
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run result: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("tool node did not stop")
+	}
+}

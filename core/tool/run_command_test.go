@@ -80,3 +80,53 @@ func TestRunCommandChild(t *testing.T) {
 		os.Exit(7)
 	}
 }
+
+// An interpreter passes the complete exported environment. The legacy API
+// also accepts host overrides, so preserve the distinction through forwarding.
+func TestRunCommandCompleteEnvironmentSurvivesNativeForwarding(t *testing.T) {
+	t.Setenv("RUN_COMMAND_INHERITED", "host-value")
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry, _ := loadTestRegistry(t, commandBatch(Command{Name: "forward", Run: func(ctx context.Context, e *Execution) (any, error) {
+		return RunCommand(ctx, nil, []string{program}, e)
+	}}))
+	for _, tc := range []struct {
+		name     string
+		complete bool
+		env      []string
+		want     string
+	}{
+		{"overrides-inherit", false, nil, "host-value"},
+		{"complete-empty", true, nil, ""},
+		{"complete-set", true, []string{"RUN_COMMAND_INHERITED=shell-value"}, "shell-value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			ctx := ContextWithExternalCommandRunner(t.Context(), func(_ context.Context, cmd *exec.Cmd) error {
+				called = true
+				if cmd.Env == nil {
+					t.Fatal("nil Cmd.Env would silently inherit host variables")
+				}
+				got := ""
+				for _, value := range cmd.Env {
+					if strings.HasPrefix(value, "RUN_COMMAND_INHERITED=") {
+						got = strings.TrimPrefix(value, "RUN_COMMAND_INHERITED=")
+					}
+				}
+				if got != tc.want {
+					t.Fatalf("environment value=%q, want %q", got, tc.want)
+				}
+				return nil
+			})
+			_, err := RunCommand(ctx, registry, []string{"forward"}, &Execution{Dir: t.TempDir(), Env: tc.env, EnvComplete: tc.complete})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !called {
+				t.Fatal("forwarded external command was not supervised")
+			}
+		})
+	}
+}

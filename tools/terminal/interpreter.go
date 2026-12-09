@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"sync"
 
 	coretool "github.com/chainreactors/cyber/core/tool"
@@ -63,7 +64,7 @@ func (t *BashTool) interpreterAttachment(script *syntax.File, execution *coretoo
 							return err
 						}
 						parent := &coretool.Execution{
-							ID: id, Dir: hc.Dir, Env: exportedShellEnv(hc.Env),
+							ID: id, Dir: hc.Dir, Env: exportedShellEnv(hc.Env), EnvComplete: true,
 							Stdin: hc.Stdin, Stdout: hc.Stdout, Stderr: hc.Stderr,
 						}
 						details, runErr := coretool.RunCommand(callCtx, t.registry, argv, parent)
@@ -143,12 +144,22 @@ func runScript(ctx context.Context, runner *interp.Runner, script *syntax.File) 
 }
 
 func exportedShellEnv(env expand.Environ) []string {
-	var values []string
+	// Environ.Each may repeat a name: later values shadow earlier ones,
+	// including unset and unexported values. Filtering while appending would
+	// retain the inherited export even after the shell removed it.
+	exported := make(map[string]string)
 	env.Each(func(name string, value expand.Variable) bool {
 		if value.IsSet() && value.Exported {
-			values = append(values, name+"="+value.String())
+			exported[name] = value.String()
+		} else {
+			delete(exported, name)
 		}
 		return true
 	})
+	values := make([]string, 0, len(exported))
+	for name, value := range exported {
+		values = append(values, name+"="+value)
+	}
+	sort.Strings(values)
 	return values
 }

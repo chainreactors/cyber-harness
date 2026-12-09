@@ -31,7 +31,10 @@ func RunCommand(ctx context.Context, registry CommandExecutor, argv []string, pa
 	if registry != nil && !strings.ContainsAny(name, `/\`) && registry.Has(name) {
 		return registry.Run(ctx, argv, parent)
 	}
-	env := mergeCommandEnvironment(os.Environ(), parent.Env)
+	env := append([]string{}, parent.Env...)
+	if !parent.EnvComplete {
+		env = mergeCommandEnvironment(os.Environ(), parent.Env)
+	}
 	path, err := interp.LookPathDir(parent.Dir, expand.ListEnviron(env...), name)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, exec.ErrNotFound)
@@ -40,6 +43,9 @@ func RunCommand(ctx context.Context, registry CommandExecutor, argv []string, pa
 	cmd.Dir = parent.Dir
 	cmd.Env = env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = parent.Stdin, parent.Stdout, parent.Stderr
+	if run, ok := ctx.Value(externalCommandRunnerKey{}).(ExternalCommandRunner); ok && run != nil {
+		return nil, run(ctx, cmd)
+	}
 	if err := runExternalCommand(ctx, cmd); err != nil {
 		return nil, err
 	}

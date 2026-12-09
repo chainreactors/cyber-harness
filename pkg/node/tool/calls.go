@@ -137,6 +137,8 @@ func (h *CallHandler) ForwardProgress(progress *toolpb.Progress) {
 }
 
 // Cancel handles connection-level tool cancellation before namespace dispatch.
+// It reports whether an accepted call was canceled; other cancellations remain
+// available to the connection's registered namespaces.
 func (h *CallHandler) Cancel(envelope *aop.Envelope) bool {
 	if envelope == nil || envelope.Payload == nil || !envelope.Payload.MessageIs(&aop.ProtocolMessage{}) {
 		return false
@@ -149,8 +151,9 @@ func (h *CallHandler) Cancel(envelope *aop.Envelope) bool {
 	defer h.mu.Unlock()
 	if state := h.calls[value.GetCancelOperation().TargetId]; state != nil {
 		state.cancel()
+		return true
 	}
-	return true
+	return false
 }
 
 // Close revokes admission, cancels accepted calls, and waits for their cleanup.

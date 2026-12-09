@@ -163,6 +163,21 @@ func (s *FlowStore) addFiles(f Flow, files [2]*os.File) Flow {
 	return f
 }
 
+// After returns isolated retained metadata after a monotonic cursor, without
+// reading body files. Consumers can bound transport memory independently.
+func (s *FlowStore) After(sequence int) []Flow {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var result []Flow
+	for n := 0; n < s.size; n++ {
+		flow := s.flows[(s.head+n)%s.cap]
+		if flowSequence(flow.Id) > sequence {
+			result = append(result, cloneFlowMetadata(flow))
+		}
+	}
+	return result
+}
+
 func (s *FlowStore) Query(opts Filter) []Flow {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -547,4 +562,63 @@ func (s *FlowStore) closeIndex() error {
 	file := s.indexFile
 	s.indexFile = nil
 	return errors.Join(file.Sync(), file.Close())
+}
+
+// BoundedFlow renders bodies within a fixed budget while excluding eviction.
+func (s *FlowStore) BoundedFlow(flow Flow, limit int64) *traffic.Flow {
+	copy := cloneFlowMetadata(flow)
+	if limit < 0 {
+		limit = 0
+	}
+	s.bodyMu.RLock()
+	defer s.bodyMu.RUnlock()
+	s.mu.RLock()
+	sizes, retained := s.files[flow.Id]
+	dir := s.bodyDir
+	s.mu.RUnlock()
+	mark := func(reason string) {
+		copy.Complete = false
+		copy.Error = strings.TrimPrefix(copy.Error+"; "+reason, "; ")
+	}
+	for side := 0; side < 2; side++ {
+		var body *[]byte
+		if side == 0 && copy.Request != nil {
+			body = &copy.Request.Body
+		}
+		if side == 1 && copy.Response != nil {
+			body = &copy.Response.Body
+		}
+		if body == nil {
+			continue
+		}
+		if int64(len(*body)) > limit {
+			*body = (*body)[:limit]
+			mark("captured body retained as a bounded preview")
+		}
+		if !retained {
+			mark("flow body no longer retained")
+			continue
+		}
+		size := sizes[side]
+		if size < 0 {
+			continue
+		}
+		if size > limit {
+			mark("captured body retained as a bounded preview")
+			continue
+		}
+		file, err := os.Open(filepath.Join(dir, "body", bodyFileName(flow.Id, side)))
+		if err != nil {
+			mark("captured body unavailable")
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(file, limit+1))
+		err = errors.Join(err, file.Close())
+		if err != nil || int64(len(data)) != size || int64(len(data)) > limit {
+			mark("captured body incomplete")
+			continue
+		}
+		*body = data
+	}
+	return copy.Flow
 }
