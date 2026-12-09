@@ -3,6 +3,9 @@ package spray
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -205,5 +208,33 @@ func TestExecuteDebugActivatesTelemetryLogger(t *testing.T) {
 	}
 	if got := logs.String(); !strings.Contains(got, "● spray debug enabled") {
 		t.Fatalf("debug logs = %q", got)
+	}
+}
+
+func TestRunReadsURLFileFromExecutionDir(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	cmd := New(nil)
+	cmd.SetWorkDir(t.TempDir())
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "urls.txt"), []byte(server.URL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var output bytes.Buffer
+	_, err := cmd.Run(context.Background(), &coretool.Execution{
+		Args:   []string{"-l", "urls.txt", "-j"},
+		Dir:    dir,
+		Stdout: &output,
+		Stderr: &output,
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v\n%s", err, output.String())
+	}
+	if !strings.Contains(output.String(), server.URL) {
+		t.Fatalf("Run() did not scan the URL file from the execution directory:\n%s", output.String())
 	}
 }

@@ -87,7 +87,7 @@ func TestConfigureBrowserOptionsPriority(t *testing.T) {
 			err := configureBrowserOptionsWith(&tt.options, func() (browserutil.Binary, error) {
 				calls++
 				return tt.discovered, tt.discoveryErr
-			})
+			}, false)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("configureBrowserOptionsWith error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -99,6 +99,33 @@ func TestConfigureBrowserOptionsPriority(t *testing.T) {
 			}
 			if tt.options.UseInstalledChrome != tt.wantInstalled {
 				t.Fatalf("UseInstalledChrome = %v, want %v", tt.options.UseInstalledChrome, tt.wantInstalled)
+			}
+		})
+	}
+}
+
+func TestConfigureBrowserOptionsDisablesSandboxForLocalBrowserAsRoot(t *testing.T) {
+	discover := func() (browserutil.Binary, error) { return browserutil.Binary{}, nil }
+	tests := []struct {
+		name    string
+		options katanatypes.Options
+		root    bool
+		want    bool
+	}{
+		{name: "headless as root", options: katanatypes.Options{Headless: true}, root: true, want: true},
+		{name: "hybrid as root", options: katanatypes.Options{HeadlessHybrid: true}, root: true, want: true},
+		{name: "explicit browser path as root", options: katanatypes.Options{Headless: true, SystemChromePath: "/explicit/chrome"}, root: true, want: true},
+		{name: "remote CDP as root", options: katanatypes.Options{Headless: true, ChromeWSUrl: "ws://127.0.0.1:9222/devtools/browser/test"}, root: true},
+		{name: "standard crawler as root", options: katanatypes.Options{}, root: true},
+		{name: "headless as non-root", options: katanatypes.Options{Headless: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := configureBrowserOptionsWith(&tt.options, discover, tt.root); err != nil {
+				t.Fatal(err)
+			}
+			if tt.options.HeadlessNoSandbox != tt.want {
+				t.Fatalf("HeadlessNoSandbox = %v, want %v", tt.options.HeadlessNoSandbox, tt.want)
 			}
 		})
 	}
@@ -266,7 +293,7 @@ func TestE2EHeadlessReusesDiscoveredBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse headless options: %v", err)
 	}
-	if err := configureBrowserOptionsWith(options, browserutil.Discover); err != nil {
+	if err := configureBrowserOptionsWith(options, browserutil.Discover, os.Geteuid() == 0); err != nil {
 		t.Fatalf("configure browser options: %v", err)
 	}
 	if options.SystemChromePath != binary.Path || !options.UseInstalledChrome {

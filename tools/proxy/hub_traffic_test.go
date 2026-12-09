@@ -2,8 +2,10 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -83,6 +85,34 @@ func TestHubStampsToolID(t *testing.T) {
 	}
 	if flows[0].Operation.GetCallId() != "tool-abc" {
 		t.Fatalf("call id = %q, want %q", flows[0].Operation.GetCallId(), "tool-abc")
+	}
+}
+
+// TestHubRecordsFailedConnectWithCallID verifies a CONNECT whose upstream dial
+// fails is still recorded and attributed to the calling invocation.
+func TestHubRecordsFailedConnectWithCallID(t *testing.T) {
+	dead := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	hub := startHub(t, true)
+
+	client := hubClient(t, hub, "tool-connect")
+	client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	if resp, err := client.Get(deadURL); err == nil {
+		resp.Body.Close()
+		t.Fatal("request to a closed upstream succeeded")
+	}
+
+	flows := waitForFlows(t, hub.store, 1)
+	if len(flows) != 1 {
+		t.Fatalf("captured %d flows, want 1 failed CONNECT", len(flows))
+	}
+	flow := flows[0]
+	if flow.Request.GetMethod() != http.MethodConnect || flow.Error == "" {
+		t.Fatalf("flow method=%q error=%q, want failed CONNECT", flow.Request.GetMethod(), flow.Error)
+	}
+	if got := flow.Operation.GetCallId(); got != "tool-connect" {
+		t.Fatalf("call id = %q, want %q", got, "tool-connect")
 	}
 }
 

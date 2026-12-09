@@ -3,6 +3,7 @@ package gogo
 import (
 	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -57,6 +58,8 @@ func TestQuickReferenceUsesCurrentFlagAndPresetContract(t *testing.T) {
 		"-o <format>",
 		"-f <file>",
 		"-O <format>",
+		"-C             Disable compressed file output",
+		"-f results.jsonl -O jl -C",
 		"-j <json-file>",
 		"-P port",
 		"Runtime port preset/tag/alias, range, or explicit ports (currently observed: top1, top2, top3, all, -",
@@ -73,17 +76,14 @@ func TestQuickReferenceUsesCurrentFlagAndPresetContract(t *testing.T) {
 
 func TestNormalizeArgsKeepsOutputFormatsAndResolvesFiles(t *testing.T) {
 	dir := t.TempDir()
-	cmd := New(nil)
-	cmd.SetWorkDir(dir)
-
-	got := cmd.normalizeArgs([]string{
+	got := normalizeArgs([]string{
 		"-i", "127.0.0.1",
 		"-o", "jsonl",
 		"-f", "out.jsonl",
 		"--json", "previous.dat",
 		"--file-output=jsonl",
 		"--exclude-file=exclude.txt",
-	})
+	}, dir)
 	want := []string{
 		"-i", "127.0.0.1",
 		"-o", "jsonl",
@@ -98,10 +98,36 @@ func TestNormalizeArgsKeepsOutputFormatsAndResolvesFiles(t *testing.T) {
 }
 
 func TestNormalizeArgsPreservesMissingNativeFileArgument(t *testing.T) {
-	cmd := New(nil)
-	got := cmd.normalizeArgs([]string{"-i", "127.0.0.1", "-j", "-t", "100"})
+	got := normalizeArgs([]string{"-i", "127.0.0.1", "-j", "-t", "100"}, "")
 	want := []string{"-i", "127.0.0.1", "-j", "-t", "100"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("normalizeArgs() = %#v, want %#v", got, want)
+	}
+}
+
+func TestRunResolvesFileArgumentsAgainstExecutionDir(t *testing.T) {
+	cmd := New(nil)
+	shared := t.TempDir()
+	cmd.SetWorkDir(shared)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "targets.txt"), []byte("127.0.0.1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var output bytes.Buffer
+	_, err := cmd.Run(context.Background(), &coretool.Execution{
+		Args:   []string{"-l", "targets.txt", "-p", "1", "-f", "results.jsonl", "-O", "jl", "-C"},
+		Dir:    dir,
+		Stdout: &output,
+		Stderr: &output,
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v\n%s", err, output.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "results.jsonl")); err != nil {
+		t.Fatalf("output file not written to the execution directory: %v\n%s", err, output.String())
+	}
+	if _, err := os.Stat(filepath.Join(shared, "results.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("output file written to the shared command directory: %v", err)
 	}
 }
