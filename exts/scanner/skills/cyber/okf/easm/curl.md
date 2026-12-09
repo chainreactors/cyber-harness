@@ -24,8 +24,10 @@ Capabilities:
 - include response headers (`-i`/`-I`), dump them separately (`-D`), write the
   body to a file (`-o`), and report outcome fields (`-w`, e.g. `%{http_code}`,
   `%{url_effective}`)
-- fail on HTTP error responses (`-f`), set a transfer deadline (`-m`), and
+- fail on HTTP error responses (`-f`), set a per-attempt deadline (`-m`), and
   select HTTP/1.1 or HTTP/2 (`--http1.1`/`--http2`)
+- retry timeouts and transient HTTP statuses (`--retry`, `--retry-delay`,
+  `--retry-max-time`); retries are off unless `--retry` is given
 - route a hostname to an explicit address (`--resolve`) when running without a
   proxy; preserve URL dot segments with `--path-as-is`
 
@@ -37,6 +39,7 @@ curl -X POST -d 'a=1&b=2' <url>
 curl -H 'Authorization: Bearer ...' -i <url>
 curl -L -b 'sid=abc' -c jar.txt <url>
 curl -fsSL -m 10 <url>
+curl -fsSL --retry 2 --retry-max-time 30 <url>
 curl -D headers.txt -o body.bin <url>
 curl --resolve example.test:443:192.0.2.10 https://example.test/
 ```

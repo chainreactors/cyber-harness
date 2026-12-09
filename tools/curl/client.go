@@ -108,12 +108,6 @@ func (c *Command) do(ctx context.Context, req *Request, egress coretool.Egress, 
 		contentType = ""
 	}
 
-	if req.MaxTime > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, req.MaxTime)
-		defer cancel()
-	}
-
 	httpReq, err := http.NewRequestWithContext(ctx, req.Method, target.String(), body)
 	if err != nil {
 		return fmt.Errorf("curl: %w", err)
@@ -141,72 +135,138 @@ func (c *Command) do(ctx context.Context, req *Request, egress coretool.Egress, 
 		httpReq = httpReq.WithContext(httptrace.WithClientTrace(httpReq.Context(), traceCtx))
 	}
 
-	if req.Verbose && !req.Silent {
-		writeVerboseRequest(stderr, httpReq)
-	}
-
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		if isTimeoutError(err) {
-			return fmt.Errorf("curl: (28) %w", err)
+	var out io.Writer
+	var closeOut func()
+	defer func() {
+		if closeOut != nil {
+			closeOut()
 		}
-		return fmt.Errorf("curl: (7) %w", err)
-	}
-	defer resp.Body.Close()
-
-	if req.Verbose && !req.Silent {
-		writeVerboseResponse(stderr, resp)
-	}
-
-	if err := dumpResponseHeaders(req, responses, workDir, stdout); err != nil {
-		return err
-	}
-	failed := req.Fail && resp.StatusCode >= http.StatusBadRequest
-	if failed && !req.Include {
-		// curl leaves -o untouched (and does not create it) when --fail rejects
-		// a response, unless headers were explicitly requested with -i.
-		return c.failResponse(ctx, client, req, resp, workDir, stdout)
-	}
-
-	out, closeOut, err := outputWriter(req, workDir, stdout)
-	if err != nil {
-		return err
-	}
-	defer closeOut()
-
-	if req.Include {
-		for i := range responses {
-			writeStatusAndHeaders(out, &responses[i])
+	}()
+	headersDumped := false
+	started := time.Now()
+	for attempt := 0; ; attempt++ {
+		// Clone the original request, not a redirect or a cookie-mutated attempt.
+		// buildBody's in-memory readers give net/http a replayable GetBody; files
+		// and multipart boundaries are read/generated just once per invocation.
+		attemptCtx := httpReq.Context()
+		cancel := func() {}
+		if req.MaxTime > 0 {
+			attemptCtx, cancel = context.WithTimeout(attemptCtx, req.MaxTime)
 		}
-	}
-	if failed {
-		return c.failResponse(ctx, client, req, resp, workDir, stdout)
-	}
-	var written int64
-	if req.Head {
-		// Drain and discard a body some non-conforming servers attach to a
-		// header-only request, so the connection remains reusable.
-		_, err = io.Copy(io.Discard, resp.Body)
-	} else {
-		written, err = copyResponse(out, resp.Body, req.NoBuffer)
-	}
-	if err != nil {
-		if isTimeoutError(err) {
-			return fmt.Errorf("curl: (28) %w", err)
+		request := httpReq.Clone(attemptCtx)
+		if attempt > 0 && httpReq.GetBody != nil {
+			request.Body, err = httpReq.GetBody()
+			if err != nil {
+				cancel()
+				return fmt.Errorf("curl: (26) Failed to replay request body: %w", err)
+			}
 		}
-		return fmt.Errorf("curl: (56) %w", err)
-	}
+		responses = responses[:0]
+		var resp *http.Response
+		var written int64
+		// End the body and timeout lifetime before waiting or starting a retry.
+		err = func() error {
+			if req.Verbose && !req.Silent {
+				writeVerboseRequest(stderr, request)
+			}
+			attemptResp, exchangeErr := client.Do(request)
+			if exchangeErr != nil {
+				if isTimeoutError(exchangeErr) {
+					return fmt.Errorf("curl: (28) %w", exchangeErr)
+				}
+				return fmt.Errorf("curl: (7) %w", exchangeErr)
+			}
+			defer attemptResp.Body.Close()
+			resp = attemptResp
+			if req.Verbose && !req.Silent {
+				writeVerboseResponse(stderr, resp)
+			}
+			if err := dumpResponseHeaders(req, responses, workDir, stdout, headersDumped); err != nil {
+				return err
+			}
+			headersDumped = true
+			failed := req.Fail && resp.StatusCode >= http.StatusBadRequest
+			if failed && !req.Include {
+				// --fail leaves -o untouched unless headers were requested with -i.
+				return nil
+			}
+			if out == nil {
+				out, closeOut, exchangeErr = outputWriter(req, workDir, stdout)
+				if exchangeErr != nil {
+					return exchangeErr
+				}
+			}
+			if req.Include {
+				for i := range responses {
+					writeStatusAndHeaders(out, &responses[i])
+				}
+			}
+			if failed {
+				return nil
+			}
+			if req.Head {
+				_, exchangeErr = io.Copy(io.Discard, resp.Body)
+			} else {
+				written, exchangeErr = copyResponse(out, resp.Body, req.NoBuffer)
+			}
+			if exchangeErr != nil {
+				if isTimeoutError(exchangeErr) {
+					return fmt.Errorf("curl: (28) %w", exchangeErr)
+				}
+				return fmt.Errorf("curl: (56) %w", exchangeErr)
+			}
+			return nil
+		}()
+		cancel()
 
-	if err := persistResponseCookies(c, client, req, resp, workDir); err != nil {
-		return err
+		transient := isTimeoutError(err) || (err == nil && retryableStatus(resp.StatusCode))
+		if ctx.Err() == nil && transient && attempt < req.Retry {
+			again, waitErr := req.waitForRetry(ctx, started, attempt, resp, stderr)
+			if waitErr != nil {
+				if isTimeoutError(waitErr) {
+					return fmt.Errorf("curl: (28) %w", waitErr)
+				}
+				return fmt.Errorf("curl: %w", waitErr)
+			}
+			if again {
+				// Only rewind regular files opened by -o. Stdout and pipes cannot be
+				// retracted, matching curl's streaming retry behavior.
+				if out != nil && req.Output != "" && req.Output != "-" {
+					file := out.(*os.File)
+					info, err := file.Stat()
+					if err != nil {
+						return fmt.Errorf("curl: (23) Failed to inspect output: %w", err)
+					}
+					if info.Mode().IsRegular() {
+						if _, err := file.Seek(0, io.SeekStart); err != nil {
+							return fmt.Errorf("curl: (23) Failed to rewind output: %w", err)
+						}
+						if err := file.Truncate(0); err != nil {
+							return fmt.Errorf("curl: (23) Failed to truncate output: %w", err)
+						}
+					}
+				}
+				if resp != nil {
+					c.emitArtifact(ctx, traffic.FlowFromHTTP(resp.Request, resp, nil, nil), written)
+				}
+				continue
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if req.Fail && resp.StatusCode >= http.StatusBadRequest {
+			return c.failResponse(ctx, client, req, resp, workDir, stdout)
+		}
+		if err := persistResponseCookies(c, client, req, resp, workDir); err != nil {
+			return err
+		}
+		if req.WriteOut != "" {
+			fmt.Fprint(stdout, expandWriteOut(req.WriteOut, resp, written))
+		}
+		c.emitArtifact(ctx, traffic.FlowFromHTTP(resp.Request, resp, nil, nil), written)
+		return nil
 	}
-
-	if req.WriteOut != "" {
-		fmt.Fprint(stdout, expandWriteOut(req.WriteOut, resp, written))
-	}
-
-	c.emitArtifact(ctx, traffic.FlowFromHTTP(resp.Request, resp, nil, nil), written)
-	return nil
 }
 
 func (c *Command) failResponse(ctx context.Context, client *http.Client, req *Request, resp *http.Response, workDir string, stdout io.Writer) error {
@@ -717,7 +777,7 @@ func traceResponseHeaderBlocks(resp *http.Response) [][]byte {
 	return blocks
 }
 
-func dumpResponseHeaders(req *Request, responses []http.Response, workDir string, stdout io.Writer) error {
+func dumpResponseHeaders(req *Request, responses []http.Response, workDir string, stdout io.Writer, appendHeaders bool) error {
 	if req.DumpHeader == "" {
 		return nil
 	}
@@ -728,7 +788,11 @@ func dumpResponseHeaders(req *Request, responses []http.Response, workDir string
 		return nil
 	}
 	path := resolvePath(workDir, req.DumpHeader)
-	file, err := os.Create(path)
+	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	if appendHeaders {
+		flags = os.O_WRONLY | os.O_CREATE | os.O_APPEND
+	}
+	file, err := os.OpenFile(path, flags, 0666)
 	if err != nil {
 		return fmt.Errorf("curl: (23) Failed to create dump-header %q: %w", req.DumpHeader, err)
 	}

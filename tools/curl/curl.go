@@ -81,7 +81,10 @@ Supported options:
   -k, --insecure               Do not verify TLS
   -x, --proxy <url>            Use this proxy instead of the runner egress
       --connect-timeout <s>    Connection timeout, seconds
-  -m, --max-time <s>           Overall timeout, seconds
+  -m, --max-time <s>           Timeout per attempt, seconds
+      --retry <n>              Retry transient failures up to n additional times
+      --retry-delay <s>        Fixed retry delay (0 uses exponential backoff)
+      --retry-max-time <s>     Window for starting retries (0 is unlimited)
       --http2                  Prefer HTTP/2
       --http1.1                Force HTTP/1.1
       --resolve host:port:addr Route a host/port to an explicit address
@@ -93,6 +96,12 @@ Connection mappings preserve the URL, HTTP Host and TLS verification name.
 Mapped calls through HTTP/HTTPS proxies use CONNECT, including HTTP targets;
 the proxy must permit CONNECT to the selected port. Unlike system curl's
 ordinary HTTP proxy mode, --resolve is applied before opening the tunnel.
+
+Retries cover timeouts and HTTP 408, 429, 500, 502, 503, 504, 522 and 524.
+The default delay doubles from 1 second up to 10 minutes; Retry-After can
+extend it. The caller's cancellation/deadline still bounds the whole command.
+Retry output files are rewound; stdout/pipes retain bytes already written.
+Use --fail to suppress HTTP error bodies. Request bodies are replayed on retry.
 
 Unlisted flags are rejected rather than silently ignored. Requests are routed
 through the runner proxy and published as a typed HTTP observation; a browser User-Agent and
@@ -108,6 +117,7 @@ func (c *Command) QuickReference() string {
   curl -I <url>                  HEAD request (headers only)
   curl -D headers.txt <url>      Save response headers separately
   curl -fsSL <url>               Follow redirects and fail on HTTP errors
+  curl -fsSL --retry 2 --retry-max-time 30 <url>   Retry transient failures
   curl -b 'sid=abc' -c jar.txt <url>   Send and persist cookies
   curl -F 'file=@a.png' <url>    Multipart form upload`
 }
