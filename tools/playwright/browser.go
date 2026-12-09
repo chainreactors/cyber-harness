@@ -155,6 +155,8 @@ Session Subcommands (multi-step interactive workflows):
     fill <session> <selector> <value>           Type into an input field
     press <session> <selector> <key>            Press a key (Enter, Tab, Shift+Enter, etc.)
     hover <session> <selector>                  Hover over an element
+    drag-by <session> <selector> <dx> [dy] [--steps N]
+                                                Press on an element, move by pixels, release
     select-option <session> <selector> <value>  Select a dropdown option
     check <session> <selector>                  Check a checkbox
     uncheck <session> <selector>                Uncheck a checkbox
@@ -173,6 +175,7 @@ Session Subcommands (multi-step interactive workflows):
     get-attribute <session> <selector> <name>   Get an element attribute value
     input-value <session> <selector>            Get the current value of an input
     is-visible <session> <selector>             Check if an element is visible
+    bounding-box <session> <selector>           Viewport position, rendered and intrinsic size
     evaluate <session> <script>                 Execute JS in session context
     screenshot <session> [options]              Screenshot session page
     url <session>                               Current URL and page title
@@ -247,6 +250,7 @@ Examples:
   playwright fill s1 "input[name=user]" "admin"
   playwright press s1 "input[name=user]" Enter
   playwright hover s1 "nav .dropdown"
+  playwright drag-by s1 ".slider-handle" 137
   playwright set-input-files s1 "input[type=file]" /tmp/shell.php
   playwright set-extra-headers s1 '{"Authorization":"Bearer token123"}'
   playwright route s1 "*/api/check" --fulfill --status 200 --body '{"valid":true}'
@@ -389,6 +393,8 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		result, err = c.execPress(ctx, subArgs)
 	case "hover":
 		result, err = c.execHover(ctx, subArgs)
+	case "drag-by":
+		result, err = c.execDragBy(ctx, subArgs)
 	case "dblclick":
 		result, err = c.execDblclick(ctx, subArgs)
 	case "select-option":
@@ -433,6 +439,8 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		result, err = c.execIsEnabled(ctx, subArgs)
 	case "inner-text":
 		result, err = c.execInnerText(ctx, subArgs)
+	case "bounding-box":
+		result, err = c.execBoundingBox(ctx, subArgs)
 	case "tap":
 		result, err = c.execTap(ctx, subArgs)
 	case "type":
