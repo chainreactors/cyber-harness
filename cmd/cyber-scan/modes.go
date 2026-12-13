@@ -324,7 +324,7 @@ func runDirectScannerMode(ctx context.Context, newProfile func(profile.Request) 
 	streaming := shouldStreamScannerOutput(scannerArgs)
 	var outputErr error
 	var captured strings.Builder
-	execution, err := bash.RunForeground(ctx, coretool.JoinCommandLine(scannerArgs[0], scannerArgs[1:]), terminaltool.Options{
+	execution, err := bash.RunForeground(ctx, bash.QuoteCommandLine(scannerArgs[0], scannerArgs[1:]), terminaltool.Options{
 		OnOutput: func(data []byte) {
 			if streaming {
 				if outputErr == nil {
@@ -361,9 +361,6 @@ func runDirectScannerMode(ctx context.Context, newProfile func(profile.Request) 
 	if !retained && execution.ID != "" {
 		return fmt.Errorf("command session %s is no longer available", execution.ID)
 	}
-	// A built-in command runs in-process, so it has no exit code and the exit
-	// status reads zero however the command ended. The unit's terminal state is
-	// the failure, and Reason carries the tool's own error text.
 	if retained && info.State != proc.StateCompleted {
 		if info.Reason != "" {
 			return errors.New(info.Reason)

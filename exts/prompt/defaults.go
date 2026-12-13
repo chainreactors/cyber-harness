@@ -102,7 +102,7 @@ func RenderEnvironment(_ context.Context, input agentprompt.Context) (string, er
 		out.WriteString(input.Agent.NodeName)
 	}
 	if input.Agent.Windows {
-		out.WriteString("\nShell: the bash tool accepts POSIX syntax. It runs native bash when Git or MSYS bash is installed, and cmd.exe only when bash is absent. Pseudo-commands run in-process; quote literal operators so they stay arguments.")
+		out.WriteString("\nShell: the bash tool runs the host's native shell (Git/MSYS bash if installed, otherwise pwsh or cmd; see the bash tool description for the active shell). Registered built-in commands are directly available on PATH and work in native pipelines, redirections, scripts, and subprocesses.")
 	}
 	return out.String(), nil
 }

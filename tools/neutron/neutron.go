@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -118,7 +119,8 @@ func (c *Command) QuickReference() string {
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("neutron", &err)
 	args := execution.Args
-	args = toolargs.ResolveRelativePaths(args, neutronFileFlags, c.WorkDir)
+	workDir := c.ExecutionDir(execution.Dir)
+	args = toolargs.ResolveRelativePaths(args, neutronFileFlags, workDir)
 	var flags neutronFlags
 	parser := toolargs.NewGoFlagsParser("neutron", &flags)
 	_, err = parser.ParseArgs(normalizeNucleiStyleArgs(args))
@@ -140,7 +142,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		defer cancel()
 	}
 
-	targets, err := readNeutronTargets(flags.Inputs, flags.Input, flags.ListFile)
+	targets, err := readNeutronTargets(flags.Inputs, flags.Input, flags.ListFile, execution.Stdin)
 	if err != nil {
 		return nil, err
 	}
@@ -314,7 +316,7 @@ func (c *Command) writeOrReturn(path, content string) (string, error) {
 	return content, nil
 }
 
-func readNeutronTargets(inputs []string, input, listFile string) ([]string, error) {
+func readNeutronTargets(inputs []string, input, listFile string, stdin io.Reader) ([]string, error) {
 	var out []string
 	out = appendNonEmpty(out, inputs...)
 	out = appendNonEmpty(out, input)
@@ -322,13 +324,22 @@ func readNeutronTargets(inputs []string, input, listFile string) ([]string, erro
 		return out, nil
 	}
 
-	f, err := os.Open(listFile)
-	if err != nil {
-		return nil, fmt.Errorf("neutron: open target list: %w", err)
+	var reader io.Reader
+	if listFile == "-" || listFile == "/dev/stdin" {
+		if stdin == nil {
+			return nil, fmt.Errorf("neutron: stdin is unavailable for '-' input")
+		}
+		reader = stdin
+	} else {
+		f, err := os.Open(listFile)
+		if err != nil {
+			return nil, fmt.Errorf("neutron: open target list: %w", err)
+		}
+		defer f.Close()
+		reader = f
 	}
-	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(reader)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {

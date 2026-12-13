@@ -1,6 +1,7 @@
 package spray
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -86,6 +87,10 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	}
 	defer release()
 	args = toolargs.ResolveRelativePaths(args, sprayFileFlags, c.ExecutionDir(execution.Dir))
+	args, stdinURLs, err := consumeStdinListFlag(args, execution.Stdin)
+	if err != nil {
+		return nil, fmt.Errorf("spray: %w", err)
+	}
 	var buf bytes.Buffer
 	jsonOut := toolargs.BoolFlagEnabled(args, "-j") || toolargs.BoolFlagEnabled(args, "--json")
 	if c.engine != nil {
@@ -102,6 +107,9 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 			}
 			if option != nil {
 				option.Quiet = !debug
+				if len(stdinURLs) > 0 {
+					option.URL = append(option.URL, stdinURLs...)
+				}
 			}
 			return nil
 		},
@@ -186,6 +194,51 @@ func withDefaultBoolFlag(args []string, flag string) []string {
 	out = append(out, args...)
 	out = append(out, flag)
 	return out
+}
+
+func consumeStdinListFlag(args []string, stdin io.Reader) ([]string, []string, error) {
+	var urls []string
+	var readOnce bool
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		isStdin := false
+		if key, val, ok := strings.Cut(arg, "="); ok && (key == "-l" || key == "--list") && (val == "-" || val == "/dev/stdin") {
+			isStdin = true
+		} else if (arg == "-l" || arg == "--list") && i+1 < len(args) && (args[i+1] == "-" || args[i+1] == "/dev/stdin") {
+			isStdin = true
+			i++
+		}
+		if isStdin {
+			if !readOnce {
+				lines, err := readLines(stdin)
+				if err != nil {
+					return nil, nil, err
+				}
+				urls = lines
+				readOnce = true
+			}
+			continue
+		}
+		out = append(out, arg)
+	}
+	return out, urls, nil
+}
+
+func readLines(r io.Reader) ([]string, error) {
+	if r == nil {
+		return nil, fmt.Errorf("stdin is unavailable for '-' input")
+	}
+	var lines []string
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return lines, scanner.Err()
 }
 
 var sprayFileFlags = map[string]bool{

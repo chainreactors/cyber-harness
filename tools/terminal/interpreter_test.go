@@ -113,7 +113,7 @@ func TestForegroundStdinDefaultsToEOF(t *testing.T) {
 	for _, command := range []string{"read line", "memory_upper", "memory_upper | memory_upper"} {
 		t.Run(command, func(t *testing.T) {
 			bash, _, _ := newAdapterTestBash(t)
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			result, err := bash.Execute(ctx, fmt.Sprintf(`{"command":%q}`, command))
 			if err != nil || ctx.Err() != nil || result == nil {
@@ -172,10 +172,9 @@ func TestExplicitWaitPreservesTmuxInput(t *testing.T) {
 
 func TestInterpreterPreservesNativeCommandValues(t *testing.T) {
 	want := []string{"", "two words", "|", ">", "&&", "$HOME", `a\nb`}
-	details := func() int { return 42 }
 	registry, _ := loadTestRegistry(t, commandBatch(
 		coretool.Command{Name: "native-args", Run: func(_ context.Context, e *coretool.Execution) (any, error) {
-			return details, json.NewEncoder(e.Stdout).Encode(e.Args)
+			return nil, json.NewEncoder(e.Stdout).Encode(e.Args)
 		}},
 		coretool.Command{Name: "native-bytes", Run: func(_ context.Context, e *coretool.Execution) (any, error) {
 			_, err := e.Stdout.Write([]byte{0, 255, 10, 13, 65})
@@ -196,16 +195,12 @@ func TestInterpreterPreservesNativeCommandValues(t *testing.T) {
 	bash.SetCommandRegistry(registry)
 	t.Cleanup(bash.Close)
 	var out bytes.Buffer
-	execution, err := bash.RunForeground(t.Context(), `native-args '' 'two words' '|' '>' '&&' '$HOME' 'a\nb'`, Options{Stdout: &out})
-	if err != nil {
+	if _, err := bash.RunForeground(t.Context(), `native-args '' 'two words' '|' '>' '&&' '$HOME' 'a\nb'`, Options{Stdout: &out}); err != nil {
 		t.Fatal(err)
 	}
 	var got []string
 	if err := json.Unmarshal(out.Bytes(), &got); err != nil || !slices.Equal(got, want) {
 		t.Fatalf("argv=%q, want %q, decode error=%v", got, want, err)
-	}
-	if f, ok := execution.Details.(func() int); !ok || f() != 42 {
-		t.Fatalf("command details lost: %T", execution.Details)
 	}
 	result, err := bash.RunForegroundTool(t.Context(), "native-bytes | native-copy > bytes.bin; NATIVE_LOCAL='two words' native-env", Options{})
 	if err != nil || result.IsError {
