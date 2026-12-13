@@ -568,28 +568,28 @@ func TestConcurrentPseudoCommandsDoNotShareOutputWriter(t *testing.T) {
 	}
 }
 
-func TestBuiltinExecutionReturnsDetails(t *testing.T) {
-	want := map[string]any{"targets": 2}
+func TestBuiltinExecutionTracksManagedSession(t *testing.T) {
 	registry, _ := loadTestRegistry(t, commandBatch(coretool.Command{Name: "details",
 		Usage: "details",
 		Run: func(_ context.Context, execution *coretool.Execution) (any, error) {
 			fmt.Fprint(execution.Stdout, "done")
-			return want, nil
+			return map[string]any{"targets": 2}, nil
 		},
 	}))
 	bash := NewBashTool(t.TempDir(), 5, nil)
 	bash.SetCommandRegistry(registry)
 	defer bash.Close()
 
-	execution, err := bash.RunForeground(context.Background(), "details", Options{})
+	var out bytes.Buffer
+	execution, err := bash.RunForeground(context.Background(), "details", Options{Stdout: &out})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if execution.ID == "" {
-		t.Fatal("execution has no PTY session ID")
+		t.Fatal("execution has no session ID")
 	}
-	if got, ok := execution.Details.(map[string]any); !ok || got["targets"] != 2 {
-		t.Fatalf("details = %#v", execution.Details)
+	if out.String() != "done" {
+		t.Fatalf("stdout = %q", out.String())
 	}
 	info, ok := bash.Manager().Get(execution.ID)
 	session, retained := execution.Session()

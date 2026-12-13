@@ -34,9 +34,9 @@ func ResolveRelativePaths(args []string, fileFlags map[string]bool, workDir stri
 }
 
 // resolvePath resolves a single path relative to workDir.
-// Returns value unchanged if empty, absolute, or starts with "-".
+// Returns value unchanged if empty, absolute, stdin placeholder, or starts with "-".
 func resolvePath(value, workDir string) string {
-	if value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") {
+	if value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") || value == "/dev/stdin" {
 		return value
 	}
 	return filepath.Join(workDir, value)

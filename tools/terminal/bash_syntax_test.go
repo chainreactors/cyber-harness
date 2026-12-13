@@ -21,6 +21,9 @@ func shellOutput(s string) string {
 
 func requirePOSIXShell(t *testing.T) {
 	t.Helper()
+	if !DetectShell().POSIX {
+		t.Skip("POSIX shell unavailable; active shell is " + DetectShell().Kind)
+	}
 }
 
 func TestBashShellSyntaxRouting(t *testing.T) {

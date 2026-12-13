@@ -129,16 +129,8 @@ func TestTmuxInteractiveShell(t *testing.T) {
 }
 
 func TestTmuxSessionCommandPreservesArgv(t *testing.T) {
-	line, err := sessionCommandLine([]string{"python", "-c", "print('hello world')"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	script, err := parseShellCommand(line)
-	if err != nil {
-		t.Fatal(err)
-	}
-	argv, ok := new(BashTool).literalExternal(script)
-	if !ok || !slices.Equal(argv, []string{"python", "-c", "print('hello world')"}) {
+	_, argv := sessionCommand(ShellInfo{Kind: "bash", POSIX: true}, []string{"python", "-c", "print('hello world')"})
+	if !slices.Equal(argv, []string{"python", "-c", "print('hello world')"}) {
 		t.Fatalf("session argv = %q", argv)
 	}
 }

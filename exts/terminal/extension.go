@@ -73,6 +73,7 @@ func (m *Extension) Load(scope *extension.Scope) error {
 	bash.SetEgressResolver(endpoint.Egress)
 	bash.SetCommandRegistry(executor)
 	bash.HideCommands(m.config.HiddenCommands...)
+	bash.WarmShell()
 
 	m.bash = bash
 

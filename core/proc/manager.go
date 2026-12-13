@@ -4,6 +4,10 @@
 package proc
 
 import (
+	"context"
+	"strings"
+	"sync"
+
 	"github.com/chainreactors/cyber/core/eventbus"
 	"github.com/chainreactors/utils/proc"
 )
@@ -23,7 +27,9 @@ type Sessions interface {
 // Manager wraps proc.Manager and exposes cyber's event subscription API.
 type Manager struct {
 	*proc.Manager
-	events *eventbus.Bus[proc.Event]
+	events      *eventbus.Bus[proc.Event]
+	envMu       sync.RWMutex
+	envProvider func() []string
 }
 
 // NewManager creates a Manager backed by a fresh registry.
@@ -41,9 +47,57 @@ func NewManager() *Manager {
 	return m
 }
 
+// SetEnvProvider supplies dynamic environment overrides (such as the command
+// bridge PATH and IPC variables) merged into interactive shell/command openers.
+func (m *Manager) SetEnvProvider(fn func() []string) {
+	if m == nil {
+		return
+	}
+	m.envMu.Lock()
+	m.envProvider = fn
+	m.envMu.Unlock()
+}
+
+func (m *Manager) openerEnv() []string {
+	env := proc.DefaultEnv()
+	m.envMu.RLock()
+	provider := m.envProvider
+	m.envMu.RUnlock()
+	if provider == nil {
+		return env
+	}
+	extra := provider()
+	if len(extra) == 0 {
+		return env
+	}
+	seen := make(map[string]int, len(env)+len(extra))
+	merged := make([]string, 0, len(env)+len(extra))
+	for _, list := range [][]string{env, extra} {
+		for _, kv := range list {
+			if k, _, ok := strings.Cut(kv, "="); ok {
+				key := strings.ToUpper(k)
+				if idx, exists := seen[key]; exists {
+					merged[idx] = kv
+					continue
+				}
+				seen[key] = len(merged)
+			}
+			merged = append(merged, kv)
+		}
+	}
+	return merged
+}
+
 // Openers exposes the standard session kinds for this manager.
 func (m *Manager) Openers() map[string]proc.OpenFunc {
-	return proc.DefaultOpeners(m.Manager, proc.DefaultSessionTimeout, proc.DefaultEnv())
+	return map[string]proc.OpenFunc{
+		"shell": func(ctx context.Context, spec proc.OpenSpec) (proc.OpenResult, error) {
+			return proc.ShellOpener(m.Manager, proc.DefaultSessionTimeout, m.openerEnv())(ctx, spec)
+		},
+		"command": func(ctx context.Context, spec proc.OpenSpec) (proc.OpenResult, error) {
+			return proc.CommandOpener(m.Manager, proc.DefaultSessionTimeout, m.openerEnv())(ctx, spec)
+		},
+	}
 }
 
 // Subscribe registers an event listener owned by the returned subscription.
