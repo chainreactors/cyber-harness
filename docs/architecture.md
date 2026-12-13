@@ -154,7 +154,7 @@ JEV 拒绝、超时、参数缺失、能力不支持或证据不足时交回主 
 
 Tool Registry 提供模型可见的结构化工具，Command Registry 提供命令行能力；`bash` 是 Tool，扫描器与 `proxy` 等可作为 Command。两者有独立贡献点和执行契约，共用注册表的撤销与排空机制。
 
-`BashTool` 启动即建立持久化的 `CommandBridge`（本机回环 TCP + 磁盘复用的软/硬链接目录），并将链接目录前置注入 `PATH`：除 `tmux new-session` 拉起单个交互式外部程序直连真实 PTY 外，所有内置命令、管道、重定向、复合脚本与外部命令均统一通过 `procbus.Manager`（`tmux`）托管的持久化原生 Shell 会话执行（Unix 为 `bash`/`sh`，Windows 自动对接 Win32 `bash` → `pwsh` → `cmd`，`bash`/`pwsh` 常驻复用并在子作用域/每次执行间隔离目录与环境，超时或取消直接终止整棵进程树），子进程及 `tmux`/Web PTY 会话中的命令调用通过链接与 `init()` 拦截自动回流当前宿主 `CommandRegistry`。工具入口本身不创建容器或文件系统沙箱。
+`BashTool` 启动即建立持久化的 `CommandBridge`（本机回环 TCP + 磁盘复用的软/硬链接目录），并将链接目录前置注入 `PATH`：除 `tmux new-session` 拉起单个交互式外部程序直连真实 PTY 外，所有内置命令、管道、重定向、复合脚本与外部命令均统一通过原生 OS Shell 执行（Unix 为 `bash`/`sh`，Windows 自动对接 Win32 `bash` → `pwsh` → `cmd`；POSIX Shell 由内部非阻塞持久会话池常驻复用、自动补位并在子作用域隔离目录与环境，超时或取消直接终止整棵进程树），子进程及 `tmux`/Web PTY 会话中的命令调用通过链接与 `init()` 拦截自动回流当前宿主 `CommandRegistry`。工具入口本身不创建容器或文件系统沙箱。
 
 工作注册表统一跟踪 PTY 进程、pipe 进程、进程内函数和外部子系统工作，共享状态、输出与停止接口。只有 OS 进程拥有真实 PID 和进程退出码，解释器保存逻辑状态；消费者还需检查终态与错误。后台任务将取消范围交给 Manager，完成后通过 Inbox 通知；关闭按 interrupt、terminate、kill 逐级推进并排空资源。
 

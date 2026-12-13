@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	aop "github.com/chainreactors/cyber/aop"
@@ -76,7 +75,6 @@ type BashTool struct {
 	shellClosed    bool
 	idleShells     []*persistentShell
 	warming        *shellWarmup
-	shellSeq       atomic.Uint64
 	shellWG        sync.WaitGroup
 	hiddenCommands map[string]struct{}
 	maxTimeout     time.Duration
@@ -196,10 +194,7 @@ func (t *BashTool) Close() {
 		t.warming = nil
 		t.shellMu.Unlock()
 		for _, w := range idle {
-			w.stopIdleTimer()
-			if w.closeControl != nil {
-				w.closeControl()
-			}
+			w.retire()
 		}
 		if t.hostCancel != nil {
 			t.hostCancel()

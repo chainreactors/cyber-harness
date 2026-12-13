@@ -3,12 +3,6 @@
 package terminal
 
 import (
-	"bufio"
-	"context"
-	"crypto/subtle"
-	"errors"
-	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"github.com/chainreactors/utils/proc"
@@ -110,13 +103,7 @@ func preparePOSIXShellEnv(shell ShellInfo, env []string) []string {
 	// shims stay #1, while Win32 bash/sh/find/sort beat C:\Windows\System32's
 	// WSL bash.exe stub and Windows find.exe/sort.exe).
 	dir := filepath.Dir(shell.Binary)
-	var binDir string
-	for _, kv := range env {
-		if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, bridgeBinDirEnv) {
-			binDir = v
-			break
-		}
-	}
+	binDir := lookupEnvValue(env, bridgeBinDirEnv)
 	sep := string(os.PathListSeparator)
 	for i, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
@@ -263,130 +250,4 @@ func resumeWindowsProcess(pid int) error {
 		return syscall.Errno(status)
 	}
 	return nil
-}
-
-type pwshControlServer struct {
-	name   string
-	mu     sync.Mutex
-	handle windows.Handle
-	closed bool
-}
-
-func newPwshControlServer() (*pwshControlServer, error) {
-	name := fmt.Sprintf("cyber-sh-%d-%s", os.Getpid(), randomHex(12))
-	fullPath, err := windows.UTF16PtrFromString(`\\.\pipe\` + name)
-	if err != nil {
-		return nil, err
-	}
-	handle, err := windows.CreateNamedPipe(
-		fullPath,
-		windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
-		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT,
-		1,
-		64<<10,
-		64<<10,
-		0,
-		nil,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create pwsh control pipe: %w", err)
-	}
-	return &pwshControlServer{name: name, handle: handle}, nil
-}
-
-func (s *pwshControlServer) PipeName() string { return s.name }
-
-func (s *pwshControlServer) Close() {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	s.closed = true
-	h := s.handle
-	s.handle = 0
-	s.mu.Unlock()
-	if h != 0 && h != windows.InvalidHandle {
-		_ = windows.CancelIoEx(h, nil)
-		_ = windows.CloseHandle(h)
-	}
-}
-
-type cancelablePipeFile struct {
-	file   *os.File
-	handle windows.Handle
-	once   sync.Once
-}
-
-func (c *cancelablePipeFile) Read(p []byte) (int, error)  { return c.file.Read(p) }
-func (c *cancelablePipeFile) Write(p []byte) (int, error) { return c.file.Write(p) }
-func (c *cancelablePipeFile) Close() error {
-	var err error
-	c.once.Do(func() {
-		_ = windows.CancelIoEx(c.handle, nil)
-		err = c.file.Close()
-	})
-	return err
-}
-
-func (s *pwshControlServer) Accept(ctx, hostCtx context.Context, expectedToken string, procDone <-chan struct{}) (io.WriteCloser, error) {
-	s.mu.Lock()
-	h := s.handle
-	s.mu.Unlock()
-	if h == 0 || h == windows.InvalidHandle {
-		return nil, errors.New("pwsh control pipe closed")
-	}
-
-	ch := make(chan error, 1)
-	go func() {
-		err := windows.ConnectNamedPipe(h, nil)
-		if errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
-			err = nil
-		}
-		ch <- err
-	}()
-
-	var callerDone <-chan struct{}
-	if ctx != nil {
-		callerDone = ctx.Done()
-	}
-	timer := time.NewTimer(15 * time.Second)
-	defer timer.Stop()
-	var waitErr error
-	select {
-	case waitErr = <-ch:
-	case <-procDone:
-		waitErr = fmt.Errorf("persistent pwsh exited before connecting")
-	case <-hostCtx.Done():
-		waitErr = hostCtx.Err()
-	case <-callerDone:
-		waitErr = ctx.Err()
-	case <-timer.C:
-		waitErr = fmt.Errorf("timed out waiting for persistent pwsh startup")
-	}
-	if waitErr != nil {
-		s.Close()
-		return nil, waitErr
-	}
-
-	// Transfer handle ownership to os.File.
-	s.mu.Lock()
-	s.closed = true
-	s.handle = 0
-	s.mu.Unlock()
-
-	pipe := &cancelablePipeFile{
-		file:   os.NewFile(uintptr(h), `\\.\pipe\`+s.name),
-		handle: h,
-	}
-	line, err := bufio.NewReader(pipe).ReadString('\n')
-	if err != nil {
-		_ = pipe.Close()
-		return nil, fmt.Errorf("read pwsh control handshake: %w", err)
-	}
-	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(line)), []byte(expectedToken)) != 1 {
-		_ = pipe.Close()
-		return nil, fmt.Errorf("invalid pwsh control handshake token")
-	}
-	return pipe, nil
 }

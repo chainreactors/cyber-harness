@@ -3,9 +3,6 @@
 package terminal
 
 import (
-	"context"
-	"errors"
-	"io"
 	"os/exec"
 	"syscall"
 	"time"
@@ -88,15 +85,4 @@ func exitErrSignal(err *exec.ExitError) string {
 		return ws.Signal().String()
 	}
 	return ""
-}
-
-type pwshControlServer struct{}
-
-func newPwshControlServer() (*pwshControlServer, error) {
-	return nil, errors.New("persistent pwsh control pipe is only supported on windows")
-}
-func (*pwshControlServer) PipeName() string { return "" }
-func (*pwshControlServer) Close()           {}
-func (*pwshControlServer) Accept(context.Context, context.Context, string, <-chan struct{}) (io.WriteCloser, error) {
-	return nil, errors.New("persistent pwsh control pipe is only supported on windows")
 }

@@ -1,7 +1,6 @@
 package terminal
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -293,8 +292,14 @@ func TestPersistentTmuxShellReusesWorkerAndIsolatesState(t *testing.T) {
 	for bash.PersistentShellCount() == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if bash.PersistentShellCount() != 1 {
-		t.Fatalf("WarmShell did not create idle persistent tmux worker: count=%d", bash.PersistentShellCount())
+	pids := bash.persistentShellPIDs()
+	if len(pids) != 1 || pids[0] <= 0 {
+		t.Fatalf("WarmShell did not park 1 real OS shell worker: pids=%v", pids)
+	}
+	workerPID := pids[0]
+	// Idle pooled shells must not pollute procbus.Manager or `tmux ls`.
+	if got := bash.Manager().List(); len(got) != 0 {
+		t.Fatalf("procbus.Manager leaked idle shell worker: %+v", got)
 	}
 	tmux := NewTmuxCommand(bash)
 	var lsOut bytes.Buffer
@@ -302,60 +307,29 @@ func TestPersistentTmuxShellReusesWorkerAndIsolatesState(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(lsOut.String(), "no server running") {
-		t.Fatalf("tmux ls should hide internal shell worker, got %q", lsOut.String())
-	}
-
-	// Run one initial command so bridge PATH is synchronized, then capture the
-	// persistent tmux worker and verify subsequent commands reuse the exact same PID.
-	if bash.Shell().POSIX {
-		info, out := runAdapterCommand(t, bash, t.Context(), "memory_echo init | memory_upper", bash.workDir)
-		if info.ExitStatus() != 0 || shellOutput(out) != "INIT" {
-			t.Fatalf("initial command failed: exit=%d out=%q", info.ExitStatus(), out)
-		}
-	}
-
-	// Verify worker lives inside procbus.Manager (tmux) with real PID, while `tmux ls` hides it.
-	var workerID string
-	var workerPID int
-	for _, info := range bash.Manager().List() {
-		if info.Kind == persistentShellKind && info.State == proc.StateRunning {
-			workerID = info.ID
-			if info.Proc != nil {
-				workerPID = info.Proc.PID
-			}
-		}
-	}
-	if workerID == "" || workerPID <= 0 {
-		t.Fatalf("persistent shell worker missing from tmux manager: %+v", bash.Manager().List())
-	}
-	lsOut.Reset()
-	if _, err := tmux.Run(t.Context(), &coretool.Execution{Args: []string{"ls"}, Stdout: &lsOut}); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(lsOut.String(), workerID) || strings.Contains(lsOut.String(), "shell-") {
-		t.Fatalf("tmux ls leaked internal shell worker: %q", lsOut.String())
+		t.Fatalf("tmux ls should stay empty, got %q", lsOut.String())
 	}
 
 	// Run multiple commands (including `exit 7` and env/cwd mutation) and verify
-	// the exact same tmux worker session stays alive and isolates state.
-	if bash.Shell().POSIX {
-		info, _ := runAdapterCommand(t, bash, t.Context(), "export LEAK_VAR=bad; cd /; exit 7", bash.workDir)
-		if info.ExitStatus() != 7 {
-			t.Fatalf("exit 7 returned %d", info.ExitStatus())
-		}
-		info, out := runAdapterCommand(t, bash, t.Context(), `printf '%s|%s' "${LEAK_VAR:-clean}" "$(pwd)"`, bash.workDir)
-		if info.ExitStatus() != 0 || !strings.HasPrefix(shellOutput(out), "clean|") {
-			t.Fatalf("state leaked across persistent shell runs: exit=%d out=%q", info.ExitStatus(), out)
-		}
-		info, out = runAdapterCommand(t, bash, t.Context(), "memory_echo reused | memory_upper", bash.workDir)
-		if info.ExitStatus() != 0 || shellOutput(out) != "REUSED" {
-			t.Fatalf("reused command failed: exit=%d out=%q", info.ExitStatus(), out)
-		}
+	// the exact same parked OS shell PID is reused and isolates state.
+	info, out := runAdapterCommand(t, bash, t.Context(), "memory_echo init | memory_upper", bash.workDir)
+	if info.ExitStatus() != 0 || shellOutput(out) != "INIT" || info.Proc == nil || info.Proc.PID != workerPID {
+		t.Fatalf("initial command failed or did not reuse parked PID %d: exit=%d out=%q proc=%+v", workerPID, info.ExitStatus(), out, info.Proc)
 	}
-
-	afterInfo, ok := bash.Manager().Get(workerID)
-	if !ok || afterInfo.State != proc.StateRunning || afterInfo.Proc == nil || afterInfo.Proc.PID != workerPID {
-		t.Fatalf("persistent tmux worker was not reused: before=(%s,%d) after=%+v", workerID, workerPID, afterInfo)
+	info, _ = runAdapterCommand(t, bash, t.Context(), "export LEAK_VAR=bad; cd /; exit 7", bash.workDir)
+	if info.ExitStatus() != 7 || info.Proc == nil || info.Proc.PID != workerPID {
+		t.Fatalf("exit 7 failed: exit=%d proc=%+v", info.ExitStatus(), info.Proc)
+	}
+	info, out = runAdapterCommand(t, bash, t.Context(), `printf '%s|%s' "${LEAK_VAR:-clean}" "$(pwd)"`, bash.workDir)
+	if info.ExitStatus() != 0 || !strings.HasPrefix(shellOutput(out), "clean|") || info.Proc == nil || info.Proc.PID != workerPID {
+		t.Fatalf("state leaked across persistent shell runs: exit=%d out=%q proc=%+v", info.ExitStatus(), out, info.Proc)
+	}
+	info, out = runAdapterCommand(t, bash, t.Context(), "memory_echo reused | memory_upper", bash.workDir)
+	if info.ExitStatus() != 0 || shellOutput(out) != "REUSED" || info.Proc == nil || info.Proc.PID != workerPID {
+		t.Fatalf("reused command failed: exit=%d out=%q proc=%+v", info.ExitStatus(), out, info.Proc)
+	}
+	if after := bash.persistentShellPIDs(); len(after) != 1 || after[0] != workerPID {
+		t.Fatalf("persistent worker was not returned to pool: before=%d after=%v", workerPID, after)
 	}
 }
 
@@ -368,7 +342,7 @@ func TestPersistentTmuxShellRecoversAfterCancel(t *testing.T) {
 	defer cancel()
 	_, _ = bash.RunForeground(ctx, "sleep 30", Options{})
 
-	// Next command must seamlessly spawn a fresh persistent tmux worker.
+	// Next command must seamlessly spawn a fresh persistent worker.
 	info, out := runAdapterCommand(t, bash, t.Context(), "memory_echo recovered | memory_upper", bash.workDir)
 	if info.ExitStatus() != 0 || shellOutput(out) != "RECOVERED" {
 		t.Fatalf("recovery after cancel failed: exit=%d out=%q", info.ExitStatus(), out)
@@ -382,22 +356,18 @@ func TestPersistentTmuxSchedulerAutoScalesWithoutBlocking(t *testing.T) {
 	bash, _, state := newAdapterTestBash(t)
 	bash.WarmShell()
 
-	// Wait until the parked tmux session is ready and capture its PID.
+	// Wait until the parked shell session is ready and capture its PID.
 	deadline := time.Now().Add(5 * time.Second)
 	for bash.PersistentShellCount() == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	var parkedPID int
-	for _, info := range bash.Manager().List() {
-		if info.Kind == persistentShellKind && info.State == proc.StateRunning && info.Proc != nil {
-			parkedPID = info.Proc.PID
-		}
+	pids := bash.persistentShellPIDs()
+	if len(pids) != 1 || pids[0] <= 0 {
+		t.Fatalf("expected parked shell with real PID, got %v", pids)
 	}
-	if parkedPID <= 0 {
-		t.Fatalf("expected parked tmux shell with real PID, got %+v", bash.Manager().List())
-	}
+	parkedPID := pids[0]
 
-	// 1. Start a blocking command on the parked tmux session (occupies parkedPID).
+	// 1. Start a blocking command on the parked session (occupies parkedPID).
 	ctx1, cancel1 := context.WithCancel(t.Context())
 	defer cancel1()
 	exec1, err := bash.Start(ctx1, "memory_wait", Options{})
@@ -405,7 +375,7 @@ func TestPersistentTmuxSchedulerAutoScalesWithoutBlocking(t *testing.T) {
 		t.Fatal(err)
 	}
 	if info1, ok := exec1.Session(); !ok || info1.Proc == nil || info1.Proc.PID != parkedPID {
-		t.Fatalf("expected first command to reuse parked tmux session PID %d, got %+v", parkedPID, info1)
+		t.Fatalf("expected first command to reuse parked session PID %d, got %+v", parkedPID, info1)
 	}
 	select {
 	case <-state.started:
@@ -414,7 +384,7 @@ func TestPersistentTmuxSchedulerAutoScalesWithoutBlocking(t *testing.T) {
 	}
 
 	// 2. While command 1 is still blocking, command 2 must NOT block: the
-	// scheduler must auto-spawn/use a second real tmux session immediately.
+	// scheduler must auto-spawn/use a second real session immediately.
 	t2 := time.Now()
 	info2, out2 := runAdapterCommand(t, bash, t.Context(), "printf nonblocking", bash.workDir)
 	elapsed2 := time.Since(t2)
@@ -422,7 +392,7 @@ func TestPersistentTmuxSchedulerAutoScalesWithoutBlocking(t *testing.T) {
 		t.Fatalf("concurrent command failed: exit=%d out=%q", info2.ExitStatus(), out2)
 	}
 	if info2.Proc == nil || info2.Proc.PID <= 0 || info2.Proc.PID == parkedPID {
-		t.Fatalf("concurrent command did not run on a distinct real tmux session: cmd1PID=%d cmd2=%+v", parkedPID, info2)
+		t.Fatalf("concurrent command did not run on a distinct real session: cmd1PID=%d cmd2=%+v", parkedPID, info2)
 	}
 	if elapsed2 > 2*time.Second {
 		t.Fatalf("concurrent command appears to have blocked: elapsed=%v", elapsed2)
@@ -435,7 +405,7 @@ func TestPersistentTmuxSchedulerAutoScalesWithoutBlocking(t *testing.T) {
 		t.Fatalf("third command failed: exit=%d out=%q", info3.ExitStatus(), out3)
 	}
 	if info3.Proc == nil || info3.Proc.PID != info2.Proc.PID {
-		t.Fatalf("third command did not reuse idle second tmux session: want PID %d, got %+v", info2.Proc.PID, info3)
+		t.Fatalf("third command did not reuse idle second session: want PID %d, got %+v", info2.Proc.PID, info3)
 	}
 
 	// 4. Interrupt command 1 via tmux send-keys C-c and confirm it stops promptly.
@@ -465,26 +435,7 @@ func TestPersistentTmuxWarmupJoinAvoidsDoubleBoot(t *testing.T) {
 		t.Fatalf("warmup join failed: exit=%d out=%q", info.ExitStatus(), out)
 	}
 	// Only 1 persistent shell session should have been created (joined, not doubled).
-	workers := 0
-	for _, s := range bash.Manager().List() {
-		if s.Kind == persistentShellKind {
-			workers++
-		}
-	}
-	if workers != 1 {
-		t.Fatalf("expected warmup join to create exactly 1 parked tmux worker, got %d", workers)
-	}
-}
-
-func newTakeNCommand(n int) coretool.Command {
-	return coretool.Command{
-		Name: fmt.Sprintf("take%d", n),
-		Run: func(_ context.Context, e *coretool.Execution) (any, error) {
-			sc := bufio.NewScanner(e.Stdin)
-			for i := 0; i < n && sc.Scan(); i++ {
-				fmt.Fprintln(e.Stdout, sc.Text())
-			}
-			return nil, nil
-		},
+	if pids := bash.persistentShellPIDs(); len(pids) != 1 || info.Proc == nil || pids[0] != info.Proc.PID {
+		t.Fatalf("expected warmup join to reuse single parked worker: pids=%v proc=%+v", pids, info.Proc)
 	}
 }

@@ -422,6 +422,15 @@ func (b *CommandBridge) Env(base []string, ctxID string) []string {
 	if binDir != "" {
 		merged = prependPathEnv(merged, binDir)
 	}
+	// Avoid Go's -race runtime 1s default atexit sleep on every short-lived shim
+	// process exit while keeping full race detection enabled.
+	if gorace := lookupEnvValue(merged, "GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace == "" {
+			merged = mergeEnv(merged, []string{"GORACE=atexit_sleep_ms=0"})
+		} else {
+			merged = mergeEnv(merged, []string{"GORACE=" + gorace + " atexit_sleep_ms=0"})
+		}
+	}
 	return merged
 }
 

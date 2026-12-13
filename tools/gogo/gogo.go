@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sync"
 
 	aop "github.com/chainreactors/cyber/aop"
 	toolpb "github.com/chainreactors/cyber/aop/tool"
@@ -85,7 +86,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		c.Logger.Debugf("gogo debug enabled")
 	}
 
-	var buf bytes.Buffer
+	var buf syncBuffer
 	opts := gogocore.RunOptions{
 		Output: &buf,
 		BeforeInit: func() error {
@@ -110,6 +111,23 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	}
 	fmt.Fprint(execution.Stdout, buf.String())
 	return nil, nil
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func (c *Command) injectProxyURL(args []string, proxy string) []string {

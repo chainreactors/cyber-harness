@@ -1,10 +1,8 @@
 package terminal
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,16 +16,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	procbus "github.com/chainreactors/cyber/core/proc"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/utils/proc"
 )
 
 const (
-	// persistentShellKind tags long-lived shell workers owned by procbus.Manager
-	// so tmux ls stays focused on user and backgrounded sessions while Manager
-	// owns their real PID, signals, lifecycle, and shutdown.
-	persistentShellKind     = "shell-worker"
 	maxIdlePersistentShells = 2
 	busyReplenishDelay      = 150 * time.Millisecond
 	extraIdleShellTTL       = 60 * time.Second
@@ -35,12 +28,7 @@ const (
 )
 
 func supportsPersistentShell(shell ShellInfo) bool {
-	switch shell.Kind {
-	case "bash", "sh", "pwsh", "powershell":
-		return shell.Binary != ""
-	default:
-		return false
-	}
+	return shell.POSIX && shell.Binary != ""
 }
 
 type envEntry struct {
@@ -48,16 +36,14 @@ type envEntry struct {
 }
 
 type persistentShell struct {
-	id           string
-	pid          int
-	shell        ShellInfo
-	baseEnv      map[string]envEntry
-	stdout       *sentinelReader
-	stderr       *sentinelReader
-	ctlWriter    *bufio.Writer // pwsh Named Pipe writer; nil for POSIX (uses tasks.Write)
-	signal       func(proc.Signal) error
-	closeControl func()
-	alive        atomic.Bool
+	shell      ShellInfo
+	baseEnv    map[string]envEntry
+	handle     *managedProcess
+	stdinWrite *os.File
+	stdout     *sentinelReader
+	stderr     *sentinelReader
+	exited     chan struct{}
+	alive      atomic.Bool
 
 	timerMu   sync.Mutex
 	idleTimer *time.Timer
@@ -72,20 +58,32 @@ func (w *persistentShell) stopIdleTimer() {
 	w.timerMu.Unlock()
 }
 
+func (w *persistentShell) kill() {
+	w.stopIdleTimer()
+	w.alive.Store(false)
+	_ = w.stdinWrite.Close()
+	w.handle.Terminate(w.exited)
+}
+
+func (w *persistentShell) retire() {
+	w.stopIdleTimer()
+	w.alive.Store(false)
+	_ = w.stdinWrite.Close()
+	go func() {
+		select {
+		case <-w.exited:
+		case <-time.After(500 * time.Millisecond):
+			w.handle.Terminate(w.exited)
+		}
+	}()
+}
+
 type shellWarmup struct {
 	shell   ShellInfo
 	done    chan struct{}
 	worker  *persistentShell
 	err     error
 	claimed atomic.Bool
-}
-
-type pwshRequest struct {
-	ID     string            `json:"id"`
-	Dir    string            `json:"dir"`
-	Env    map[string]string `json:"env,omitempty"`
-	Unset  []string          `json:"unset,omitempty"`
-	Script string            `json:"script"`
 }
 
 // Native in-memory POSIX shell loops (zero temp script files per command).
@@ -115,82 +113,13 @@ done`
 done`
 )
 
-const pwshWorkerBootstrap = `[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$__utf8 = [System.Text.UTF8Encoding]::new($false)
-$__out = [Console]::OpenStandardOutput()
-$__err = [Console]::OpenStandardError()
-$__np = [IO.Pipes.NamedPipeClientStream]::new('.', '__PIPE__', [IO.Pipes.PipeDirection]::InOut)
-$__np.Connect(5000)
-$__sr = [IO.StreamReader]::new($__np, $__utf8)
-$__sw = [IO.StreamWriter]::new($__np, $__utf8); $__sw.AutoFlush = $true
-$__sw.WriteLine('__TOKEN__')
-$__baseDir = (Get-Location).Path
-$__baseEnv = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($__e in [Environment]::GetEnvironmentVariables('Process').GetEnumerator()) {
-    $__baseEnv[[string]$__e.Key] = [string]$__e.Value
-}
-$__sep = [char]0x1e
-try {
-    while ($null -ne ($__line = $__sr.ReadLine())) {
-        if ($__line -eq '') { continue }
-        $__req = $__line | ConvertFrom-Json
-        if ($__req.dir) { Set-Location -LiteralPath $__req.dir }
-        if ($__req.env) {
-            foreach ($__p in $__req.env.PSObject.Properties) {
-                [Environment]::SetEnvironmentVariable($__p.Name, [string]$__p.Value, 'Process')
-            }
-        }
-        if ($__req.unset) {
-            foreach ($__k in $__req.unset) {
-                [Environment]::SetEnvironmentVariable([string]$__k, $null, 'Process')
-            }
-        }
-        $__ec = 0
-        $global:LASTEXITCODE = 0
-        $global:__cyber_ok = $true
-        try {
-            & ([scriptblock]::Create([string]$__req.script + ([string][char]10) + '$global:__cyber_ok = $?')) | Out-Default
-            if (-not $global:__cyber_ok) {
-                if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { $__ec = [int]$LASTEXITCODE } else { $__ec = 1 }
-            }
-        } catch {
-            [Console]::Error.WriteLine($_.ToString())
-            $__ec = 1
-        }
-        foreach ($__e in [Environment]::GetEnvironmentVariables('Process').GetEnumerator()) {
-            $__k = [string]$__e.Key
-            if (-not $__baseEnv.ContainsKey($__k)) {
-                [Environment]::SetEnvironmentVariable($__k, $null, 'Process')
-            } elseif ($__baseEnv[$__k] -ne [string]$__e.Value) {
-                [Environment]::SetEnvironmentVariable($__k, $__baseEnv[$__k], 'Process')
-            }
-        }
-        foreach ($__kv in $__baseEnv.GetEnumerator()) {
-            if ([Environment]::GetEnvironmentVariable($__kv.Key, 'Process') -ne $__kv.Value) {
-                [Environment]::SetEnvironmentVariable($__kv.Key, $__kv.Value, 'Process')
-            }
-        }
-        Set-Location -LiteralPath $__baseDir
-        [Console]::Out.Flush()
-        [Console]::Error.Flush()
-        $__mo = $__utf8.GetBytes($__sep + "__CYBER_EOF_" + $__req.id + "__:" + $__ec + $__sep)
-        $__out.Write($__mo, 0, $__mo.Length); $__out.Flush()
-        $__me = $__utf8.GetBytes($__sep + "__CYBER_EOF_" + $__req.id + "__" + $__sep)
-        $__err.Write($__me, 0, $__me.Length); $__err.Flush()
-    }
-} finally {
-    $__np.Close()
-}`
-
-// WarmShell asynchronously parks one real persistent shell session inside the
-// tmux/process manager so commands reuse it immediately without cold-start delay.
+// WarmShell asynchronously parks one real persistent OS shell session so
+// subsequent commands reuse it immediately without cold-start latency.
 func (t *BashTool) WarmShell() {
 	t.ensureWarmStandby(nil)
 }
 
-// ensureWarmStandby ensures at least one parked persistent tmux shell session is
+// ensureWarmStandby ensures at least one parked persistent shell session is
 // either already idle or actively booting, without blocking the caller.
 func (t *BashTool) ensureWarmStandby(hintEnv []string) {
 	t.shellMu.Lock()
@@ -209,7 +138,7 @@ func (t *BashTool) ensureWarmStandby(hintEnv []string) {
 		baseEnv := hintEnv
 		if len(baseEnv) == 0 {
 			// Avoid syncing a partial shim dir while sibling extensions still load;
-			// both POSIX bash/sh and pwsh apply bridge PATH dynamically per command.
+			// POSIX workers apply bridge PATH dynamically per command.
 			baseEnv = mergeEnv(os.Environ(), t.runEnv(nil))
 			if b := t.Bridge(); b != nil && b.BinDir() != "" {
 				baseEnv = b.Env(baseEnv, "")
@@ -231,11 +160,23 @@ func (t *BashTool) ensureWarmStandby(hintEnv []string) {
 	}()
 }
 
-// PersistentShellCount reports currently idle parked tmux shell sessions.
+// PersistentShellCount reports currently idle parked shell sessions.
 func (t *BashTool) PersistentShellCount() int {
 	t.shellMu.Lock()
 	defer t.shellMu.Unlock()
 	return len(t.idleShells)
+}
+
+func (t *BashTool) persistentShellPIDs() []int {
+	t.shellMu.Lock()
+	defer t.shellMu.Unlock()
+	pids := make([]int, 0, len(t.idleShells))
+	for _, w := range t.idleShells {
+		if w.alive.Load() && w.handle != nil && w.handle.PID() > 0 {
+			pids = append(pids, w.handle.PID())
+		}
+	}
+	return pids
 }
 
 func (t *BashTool) retireIdleShells() {
@@ -245,16 +186,15 @@ func (t *BashTool) retireIdleShells() {
 	t.warming = nil
 	t.shellMu.Unlock()
 	for _, w := range idle {
-		w.stopIdleTimer()
-		w.retire(t.tasks)
+		w.retire()
 	}
 }
 
-// acquirePersistentShell schedules a real tmux shell session without blocking on
+// acquirePersistentShell schedules a real OS shell session without blocking on
 // busy sessions:
 //  1. Reuse a ready idle parked session (0ms).
 //  2. Join an in-flight warm-up for the same shell if one is already booting.
-//  3. Otherwise spawn a fresh real tmux shell session immediately.
+//  3. Otherwise spawn a fresh real shell session immediately.
 func (t *BashTool) acquirePersistentShell(ctx context.Context, targetEnv []string) (*persistentShell, error) {
 	t.shellMu.Lock()
 	shell := t.shell
@@ -264,13 +204,11 @@ func (t *BashTool) acquirePersistentShell(ctx context.Context, targetEnv []strin
 		t.idleShells = t.idleShells[:n]
 		w.stopIdleTimer()
 		if w.shell == shell && w.alive.Load() {
-			if info, ok := t.tasks.Get(w.id); ok && info.State == proc.StateRunning {
-				t.shellMu.Unlock()
-				return w, nil
-			}
+			t.shellMu.Unlock()
+			return w, nil
 		}
 		t.shellMu.Unlock()
-		w.retire(t.tasks)
+		w.retire()
 		t.shellMu.Lock()
 	}
 
@@ -315,12 +253,7 @@ func (t *BashTool) releasePersistentShell(w *persistentShell, healthy bool) {
 	}
 	w.stopIdleTimer()
 	if !healthy || !w.alive.Load() || t.hostCtx.Err() != nil {
-		w.alive.Store(false)
-		_ = t.tasks.Kill(w.id)
-		if w.closeControl != nil {
-			w.closeControl()
-		}
-		// Keep a clean parked session warm for subsequent commands after a kill/cancel.
+		w.kill()
 		if t.hostCtx.Err() == nil {
 			t.ensureWarmStandby(nil)
 		}
@@ -329,7 +262,7 @@ func (t *BashTool) releasePersistentShell(w *persistentShell, healthy bool) {
 	t.shellMu.Lock()
 	if t.shellClosed || w.shell != t.shell || len(t.idleShells) >= maxIdlePersistentShells {
 		t.shellMu.Unlock()
-		w.retire(t.tasks)
+		w.retire()
 		return
 	}
 	t.idleShells = append(t.idleShells, w)
@@ -337,49 +270,31 @@ func (t *BashTool) releasePersistentShell(w *persistentShell, healthy bool) {
 	t.shellMu.Unlock()
 
 	// Scale back burst spare sessions after idle TTL while keeping the primary
-	// parked tmux session alive for instant reuse.
+	// parked session alive for instant reuse.
 	if extraSpare {
 		w.timerMu.Lock()
 		w.idleTimer = time.AfterFunc(extraIdleShellTTL, func() {
-			t.expireSpareShell(w)
+			t.evictIdleShell(w)
 		})
 		w.timerMu.Unlock()
 	}
 }
 
-func (t *BashTool) expireSpareShell(target *persistentShell) {
+func (t *BashTool) evictIdleShell(target *persistentShell) {
 	t.shellMu.Lock()
 	if len(t.idleShells) <= 1 {
 		t.shellMu.Unlock()
 		return
 	}
-	removed := false
 	for i, w := range t.idleShells {
 		if w == target {
 			t.idleShells = append(t.idleShells[:i], t.idleShells[i+1:]...)
-			removed = true
-			break
+			t.shellMu.Unlock()
+			w.retire()
+			return
 		}
 	}
 	t.shellMu.Unlock()
-	if removed {
-		target.retire(t.tasks)
-	}
-}
-
-func (w *persistentShell) retire(tasks *procbus.Manager) {
-	w.stopIdleTimer()
-	w.alive.Store(false)
-	if w.closeControl != nil {
-		w.closeControl()
-	}
-	go func() {
-		select {
-		case <-tasks.Done(w.id):
-		case <-time.After(500 * time.Millisecond):
-			_ = tasks.Kill(w.id)
-		}
-	}()
 }
 
 func (t *BashTool) startPersistentShell(ctx context.Context, shell ShellInfo, baseEnvList []string) (*persistentShell, error) {
@@ -394,163 +309,79 @@ func (t *BashTool) startPersistentShell(ctx context.Context, shell ShellInfo, ba
 	} else {
 		baseEnvList = append([]string(nil), baseEnvList...)
 	}
-	if shell.POSIX {
-		baseEnvList = preparePOSIXShellEnv(shell, baseEnvList)
-	}
+	baseEnvList = preparePOSIXShellEnv(shell, baseEnvList)
 
-	var (
-		cmd      *exec.Cmd
-		ctlSrv   *pwshControlServer
-		ctlToken string
-		err      error
-	)
-	switch shell.Kind {
-	case "pwsh", "powershell":
-		if ctlSrv, err = newPwshControlServer(); err != nil {
-			return nil, err
-		}
-		ctlToken = randomHex(16)
-		script := strings.ReplaceAll(pwshWorkerBootstrap, "__PIPE__", ctlSrv.PipeName())
-		script = strings.ReplaceAll(script, "__TOKEN__", ctlToken)
-		cmd = exec.Command(shell.Binary, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
-	case "bash":
+	var cmd *exec.Cmd
+	if shell.Kind == "bash" {
 		cmd = exec.Command(shell.Binary, "--noprofile", "--norc", "-c", bashWorkerBootstrap)
-	default:
+	} else {
 		cmd = exec.Command(shell.Binary, "-c", shWorkerBootstrap)
 	}
 	cmd.Dir = t.workDir
 	cmd.Env = baseEnvList
 
-	var closers []io.Closer
-	closeAll := func() {
-		for _, c := range closers {
-			_ = c.Close()
-		}
-		if ctlSrv != nil {
-			ctlSrv.Close()
-		}
-	}
-
-	var stdinWrite *os.File
-	if shell.POSIX {
-		sr, sw, pipeErr := os.Pipe()
-		if pipeErr != nil {
-			closeAll()
-			return nil, pipeErr
-		}
-		closers = append(closers, sr, sw)
-		cmd.Stdin = sr
-		stdinWrite = sw
+	sr, sw, err := os.Pipe()
+	if err != nil {
+		return nil, err
 	}
 	outRead, outWrite, err := os.Pipe()
 	if err != nil {
-		closeAll()
+		_ = sr.Close()
+		_ = sw.Close()
 		return nil, err
 	}
-	closers = append(closers, outRead, outWrite)
 	errRead, errWrite, err := os.Pipe()
 	if err != nil {
-		closeAll()
+		_ = sr.Close()
+		_ = sw.Close()
+		_ = outRead.Close()
+		_ = outWrite.Close()
 		return nil, err
 	}
-	closers = append(closers, errRead, errWrite)
+	cmd.Stdin = sr
 	cmd.Stdout = outWrite
 	cmd.Stderr = errWrite
 
-	worker := &persistentShell{
-		shell:   shell,
-		baseEnv: indexEnv(baseEnvList),
-		stdout:  &sentinelReader{r: outRead},
-		stderr:  &sentinelReader{r: errRead},
-	}
-	worker.alive.Store(true)
-
-	var ctlCloser atomic.Pointer[io.Closer]
-	closeCtl := func() {
-		if p := ctlCloser.Load(); p != nil && *p != nil {
-			_ = (*p).Close()
-		}
-	}
-	attach := proc.AttachFunc(func(runCtx context.Context) (*proc.Attached, error) {
-		handle, startErr := startManagedProcess(cmd)
-		if startErr != nil {
-			closeAll()
-			return nil, startErr
-		}
-		worker.pid = handle.PID()
-		worker.signal = handle.Signal
-		if sr, ok := cmd.Stdin.(*os.File); ok {
-			_ = sr.Close()
-		}
-		_ = outWrite.Close()
-		_ = errWrite.Close()
-
-		exited := make(chan struct{})
-		stopCancel := context.AfterFunc(runCtx, func() {
-			worker.alive.Store(false)
-			handle.Terminate(exited)
-		})
-		return &proc.Attached{
-			Shape:  proc.ShapePipe,
-			Input:  stdinWrite,
-			Proc:   &proc.Proc{PID: handle.PID()},
-			Signal: handle.Signal,
-			Wait: func() proc.Result {
-				waitErr := cmd.Wait()
-				worker.alive.Store(false)
-				close(exited)
-				stopCancel()
-				handle.Release()
-				_ = outRead.Close()
-				_ = errRead.Close()
-				closeCtl()
-				return shellResultFromWait(waitErr)
-			},
-			Close: func() error {
-				if stdinWrite != nil {
-					_ = stdinWrite.Close()
-				}
-				closeCtl()
-				return nil
-			},
-		}, nil
-	})
-
-	spec := proc.Spec{
-		Name:    fmt.Sprintf("shell-%s-%d", shell.Kind, t.shellSeq.Add(1)),
-		Kind:    persistentShellKind,
-		Command: shell.Binary,
-		Timeout: unlimitedTimeout,
-	}
-	info, err := t.tasks.Start(t.hostCtx, spec, attach)
+	handle, err := startManagedProcess(cmd)
+	_ = sr.Close()
+	_ = outWrite.Close()
+	_ = errWrite.Close()
 	if err != nil {
-		if ctlSrv != nil {
-			ctlSrv.Close()
-		}
+		_ = sw.Close()
+		_ = outRead.Close()
+		_ = errRead.Close()
 		return nil, err
 	}
-	worker.id = info.ID
-	t.tasks.SetKind(info.ID, persistentShellKind)
 
-	if ctlSrv != nil {
-		conn, acceptErr := ctlSrv.Accept(ctx, t.hostCtx, ctlToken, t.tasks.Done(worker.id))
-		if acceptErr != nil {
-			worker.alive.Store(false)
-			_ = t.tasks.Kill(worker.id)
-			return nil, acceptErr
-		}
-		closer := io.Closer(conn)
-		ctlCloser.Store(&closer)
-		worker.ctlWriter = bufio.NewWriter(conn)
-		worker.closeControl = func() { _ = conn.Close() }
-	} else {
-		worker.closeControl = func() { _ = stdinWrite.Close() }
+	w := &persistentShell{
+		shell:      shell,
+		baseEnv:    indexEnv(baseEnvList),
+		handle:     handle,
+		stdinWrite: sw,
+		stdout:     &sentinelReader{r: outRead},
+		stderr:     &sentinelReader{r: errRead},
+		exited:     make(chan struct{}),
 	}
-	return worker, nil
+	w.alive.Store(true)
+
+	stopHost := context.AfterFunc(t.hostCtx, func() { w.kill() })
+	t.shellWG.Add(1)
+	go func() {
+		defer t.shellWG.Done()
+		_ = cmd.Wait()
+		w.alive.Store(false)
+		close(w.exited)
+		stopHost()
+		handle.Release()
+		_ = sw.Close()
+		_ = outRead.Close()
+		_ = errRead.Close()
+	}()
+	return w, nil
 }
 
-// persistentShellAttachment leases a real parked tmux shell session for one
-// command execution: fast commands return the session to the pool; long-running
+// persistentShellAttachment leases a parked real OS shell session for one
+// managed execution: fast commands return the session to the pool; long-running
 // or backgrounded commands proactively warm a replacement standby session so
 // concurrent and subsequent commands never block.
 func (t *BashTool) persistentShellAttachment(command string, execution *coretool.Execution, options Options, drainBridge func() bool) proc.Attachment {
@@ -567,16 +398,14 @@ func (t *BashTool) persistentShellAttachment(command string, execution *coretool
 			}
 			w.alive.Store(false)
 			if sig == proc.SigKill {
-				return t.tasks.Kill(w.id)
+				w.kill()
+				return nil
 			}
-			if w.signal != nil {
-				return w.signal(sig)
-			}
-			return t.tasks.Kill(w.id)
+			return w.handle.Signal(sig)
 		}
 
 		// If the command stays busy beyond busyReplenishDelay, proactively park
-		// a fresh warm tmux session in the background so the next command never blocks.
+		// a fresh warm session in the background so the next command never blocks.
 		replenish := time.AfterFunc(busyReplenishDelay, func() {
 			t.ensureWarmStandby(execution.Env)
 		})
@@ -594,10 +423,7 @@ func (t *BashTool) persistentShellAttachment(command string, execution *coretool
 			safeOut := &syncWriter{w: outputWriter}
 			stdoutDest := joinedWriter(safeOut, options.Stdout)
 			stderrDest := joinedWriter(safeOut, options.Stderr)
-			exitCode, healthy, runErr := w.run(
-				t.tasks, command, execution.Dir, execution.Env,
-				stdoutDest, stderrDest,
-			)
+			exitCode, healthy, runErr := w.run(command, execution.Dir, execution.Env, stdoutDest, stderrDest)
 			replenish.Stop()
 			abandoned := drainBridge != nil && drainBridge()
 			if abandoned {
@@ -626,7 +452,7 @@ func (t *BashTool) persistentShellAttachment(command string, execution *coretool
 
 		return &proc.Attached{
 			Shape:  proc.ShapePipe,
-			Proc:   &proc.Proc{PID: w.pid},
+			Proc:   &proc.Proc{PID: w.handle.PID()},
 			Signal: signalWorker,
 			Input:  input,
 			Output: output,
@@ -658,48 +484,27 @@ func (c *shellCtrlInput) Close() error {
 	return nil
 }
 
-func (w *persistentShell) run(tasks *procbus.Manager, command, dir string, env []string, stdout, stderr io.Writer) (int, bool, error) {
+func (w *persistentShell) run(command, dir string, env []string, stdout, stderr io.Writer) (int, bool, error) {
 	id := randomHex(16)
-	if w.shell.POSIX {
-		script := buildPOSIXWrapperScript(w.shell, w.baseEnv, command, dir, env)
-		var payload []byte
-		if w.shell.Kind == "bash" {
-			clean := strings.ReplaceAll(script, "\x00", "")
-			payload = make([]byte, 0, len(id)+len(clean)+2)
-			payload = append(payload, id...)
-			payload = append(payload, 0)
-			payload = append(payload, clean...)
-			payload = append(payload, 0)
-		} else {
-			payload = []byte(id + "\n" + script + "__CYBER_END_" + id + "__\n")
-		}
-		if err := tasks.Write(w.id, payload); err != nil {
-			return 1, false, err
-		}
+	script := buildPOSIXWrapperScript(w.shell, w.baseEnv, command, dir, env)
+	var payload []byte
+	if w.shell.Kind == "bash" {
+		clean := strings.ReplaceAll(script, "\x00", "")
+		payload = make([]byte, 0, len(id)+len(clean)+2)
+		payload = append(payload, id...)
+		payload = append(payload, 0)
+		payload = append(payload, clean...)
+		payload = append(payload, 0)
 	} else {
-		setVars, unsetVars := diffEnv(w.baseEnv, env)
-		var envMap map[string]string
-		if len(setVars) > 0 {
-			envMap = make(map[string]string, len(setVars))
-			for _, kv := range setVars {
-				envMap[kv.key] = kv.value
-			}
-		}
-		reqBytes, err := json.Marshal(pwshRequest{ID: id, Dir: dir, Env: envMap, Unset: unsetVars, Script: command})
-		if err != nil {
-			return 1, true, err
-		}
-		if _, err := w.ctlWriter.Write(append(reqBytes, '\n')); err != nil {
-			return 1, false, err
-		}
-		if err := w.ctlWriter.Flush(); err != nil {
-			return 1, false, err
-		}
+		payload = []byte(id + "\n" + script + "__CYBER_END_" + id + "__\n")
 	}
-	return w.drainCommand(tasks, id, stdout, stderr)
+	if _, err := w.stdinWrite.Write(payload); err != nil {
+		return 1, false, err
+	}
+	return w.drainCommand(id, stdout, stderr)
 }
 
-func (w *persistentShell) drainCommand(tasks *procbus.Manager, id string, stdout, stderr io.Writer) (int, bool, error) {
+func (w *persistentShell) drainCommand(id string, stdout, stderr io.Writer) (int, bool, error) {
 	outPrefix := []byte(fmt.Sprintf("%c__CYBER_EOF_%s__:", sentinelSep, id))
 	errSentinel := []byte(fmt.Sprintf("%c__CYBER_EOF_%s__%c", sentinelSep, id, sentinelSep))
 
@@ -726,17 +531,6 @@ func (w *persistentShell) drainCommand(tasks *procbus.Manager, id string, stdout
 	}()
 	wg.Wait()
 
-	if errors.Is(outErr, io.ErrUnexpectedEOF) && (errErr == nil || errors.Is(errErr, io.ErrUnexpectedEOF)) {
-		// The script explicitly terminated the shell process (e.g. `exit N` in pwsh);
-		// surface its real OS exit status and let the scheduler warm a fresh worker.
-		select {
-		case <-tasks.Done(w.id):
-			if info, ok := tasks.Get(w.id); ok && info.State != proc.StateRunning {
-				return info.ExitStatus(), false, nil
-			}
-		case <-time.After(2 * time.Second):
-		}
-	}
 	if outErr != nil {
 		return 1, false, outErr
 	}
@@ -763,7 +557,7 @@ func buildPOSIXWrapperScript(shell ShellInfo, baseEnv map[string]envEntry, comma
 			if msysDir := windowsPathToMSYS(binDir); msysDir != "" {
 				sb.WriteString("__cyber_bd=")
 				sb.WriteString(posixQuote(msysDir))
-				sb.WriteString("\ncase \":$PATH:\" in *\":$__cyber_bd:\"*) ;; *) export PATH=\"$__cyber_bd:$PATH\" ;; esac\n")
+				sb.WriteString("\ncase \":$PATH:\" in *\":$__cyber_bd:\"*) ;; *) export PATH=\"$__cyber_bd:$PATH\" ;; esac\nunset __cyber_bd\n")
 			}
 		}
 	}

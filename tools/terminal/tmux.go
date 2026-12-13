@@ -224,7 +224,7 @@ func (t *tmuxCommand) createSession(ctx context.Context, cmdParts []string, name
 func (t *tmuxCommand) cmdListSessions(selfID string) (string, error) {
 	var items []proc.Info
 	for _, it := range t.manager.List() {
-		if !isTmuxControlKind(it.Kind) && it.Kind != persistentShellKind && (selfID == "" || it.ID != selfID) {
+		if !isTmuxControlKind(it.Kind) && (selfID == "" || it.ID != selfID) {
 			items = append(items, it)
 		}
 	}

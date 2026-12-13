@@ -3,6 +3,7 @@
 package terminal
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -17,7 +18,6 @@ import (
 	"time"
 
 	coretool "github.com/chainreactors/cyber/core/tool"
-	"github.com/chainreactors/utils/proc"
 )
 
 func TestWindowsNativePwshAndCmdPipelines(t *testing.T) {
@@ -165,35 +165,14 @@ func TestWindowsNativePwshAndCmdPipelines(t *testing.T) {
 			t.Fatalf("pwsh binary pipe: exit=%d out=%q", info.ExitStatus(), out)
 		}
 
-		// 7. Persistent tmux pwsh worker reuses PID and isolates env/cwd across failures,
-		// and recovers cleanly with a replacement worker when a script calls `exit 7`.
-		knownPIDs := map[int]bool{}
-		for _, s := range bash.Manager().List() {
-			if s.Kind == persistentShellKind && s.State == proc.StateRunning && s.Proc != nil && s.Proc.PID > 0 {
-				knownPIDs[s.Proc.PID] = true
-			}
-		}
-		if len(knownPIDs) == 0 {
-			t.Fatalf("expected persistent pwsh worker in tmux manager, got %+v", bash.Manager().List())
-		}
-		info, _ = runAdapterCommand(t, bash, t.Context(), `$env:LEAK_PS = 'bad'; Set-Location sub; fail7`, dir)
-		if info.ExitStatus() != 7 {
-			t.Fatalf("pwsh fail7: got %d", info.ExitStatus())
-		}
-		info, out = runAdapterCommand(t, bash, t.Context(), `if ($env:LEAK_PS) { exit 99 }; "$PID|" + (Split-Path -Leaf (Get-Location).Path)`, dir)
-		gotPIDStr, _, _ := strings.Cut(shellOutput(out), "|")
-		var gotPID int
-		_, _ = fmt.Sscanf(gotPIDStr, "%d", &gotPID)
-		if info.ExitStatus() != 0 || !knownPIDs[gotPID] || info.Proc == nil || info.Proc.PID != gotPID {
-			t.Fatalf("pwsh worker not reused or leaked state: exit=%d out=%q gotPID=%d knownPIDs=%v proc=%+v", info.ExitStatus(), out, gotPID, knownPIDs, info.Proc)
-		}
-		info, _ = runAdapterCommand(t, bash, t.Context(), `exit 7`, dir)
+		// 7. Native pwsh state isolation and explicit exit code
+		info, _ = runAdapterCommand(t, bash, t.Context(), `$env:LEAK_PS = 'bad'; Set-Location sub; exit 7`, dir)
 		if info.ExitStatus() != 7 {
 			t.Fatalf("pwsh explicit exit 7: got %d", info.ExitStatus())
 		}
-		info, out = runAdapterCommand(t, bash, t.Context(), `gogo after_exit`, dir)
-		if info.ExitStatus() != 0 || shellOutput(out) != "gogo:after_exit" {
-			t.Fatalf("pwsh recovery after explicit exit: exit=%d out=%q", info.ExitStatus(), out)
+		info, out = runAdapterCommand(t, bash, t.Context(), `if ($env:LEAK_PS) { exit 99 }; Split-Path -Leaf (Get-Location).Path`, dir)
+		if info.ExitStatus() != 0 || shellOutput(out) != filepath.Base(dir) {
+			t.Fatalf("pwsh state isolation: exit=%d out=%q", info.ExitStatus(), out)
 		}
 	})
 
@@ -260,4 +239,17 @@ func TestWindowsNativePwshAndCmdPipelines(t *testing.T) {
 			t.Fatalf("cmd QuoteCommandLine: exit=%d got=%q want=%q err=%v", info.ExitStatus(), gotQuoted, wantQuoted, err)
 		}
 	})
+}
+
+func newTakeNCommand(n int) coretool.Command {
+	return coretool.Command{
+		Name: fmt.Sprintf("take%d", n),
+		Run: func(_ context.Context, e *coretool.Execution) (any, error) {
+			sc := bufio.NewScanner(e.Stdin)
+			for i := 0; i < n && sc.Scan(); i++ {
+				fmt.Fprintln(e.Stdout, sc.Text())
+			}
+			return nil, nil
+		},
+	}
 }
