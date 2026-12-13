@@ -175,9 +175,9 @@ func (p *managedProcess) Signal(sig proc.Signal) error {
 	}
 	if sig == proc.SigInterrupt {
 		kernel := windows.NewLazySystemDLL("kernel32.dll")
-		ok, _, err := kernel.NewProc("GenerateConsoleCtrlEvent").Call(windows.CTRL_BREAK_EVENT, uintptr(p.pid))
+		ok, _, _ := kernel.NewProc("GenerateConsoleCtrlEvent").Call(windows.CTRL_BREAK_EVENT, uintptr(p.pid))
 		if ok == 0 {
-			return err
+			p.Terminate(nil)
 		}
 		return nil
 	}

@@ -35,26 +35,23 @@ const (
 	bridgeBinDirEnv = "CYBER_CMD_BIN_DIR"
 	bridgeCtxEnv    = "CYBER_CMD_CTX"
 
-	frameReq      byte = 1
-	frameStdin    byte = 2
-	frameStdinEOF byte = 3
-	frameStdout   byte = 4
-	frameStderr   byte = 5
-	frameCancel   byte = 6
-	frameExit     byte = 7
+	frameReq       byte = 1
+	frameStdin     byte = 2
+	frameStdinEOF  byte = 3
+	frameStdout    byte = 4
+	frameStderr    byte = 5
+	frameCancel    byte = 6
+	frameExit      byte = 7
+	frameStdinPull byte = 8
 
 	bridgeChunkSize    = 32 << 10
 	bridgeMaxFrameSize = 4 << 20
-	shimStaleAge       = 7 * 24 * time.Hour
 )
 
-var (
-	pruneShimsOnce     sync.Once
-	reservedShellNames = map[string]struct{}{
-		"sh": {}, "bash": {}, "dash": {}, "zsh": {}, "fish": {},
-		"cmd": {}, "cmd.exe": {}, "pwsh": {}, "powershell": {},
-	}
-)
+var reservedShellNames = map[string]struct{}{
+	"sh": {}, "bash": {}, "dash": {}, "zsh": {}, "fish": {},
+	"cmd": {}, "cmd.exe": {}, "pwsh": {}, "powershell": {},
+}
 
 type bridgeRequest struct {
 	Token     string   `json:"token"`
@@ -65,32 +62,25 @@ type bridgeRequest struct {
 	ContextID string   `json:"context_id,omitempty"`
 }
 
-// Automatically intercept shim link invocations before main() runs, so every
-// host binary (cyber-scan, cyber-audit, agent, go test) exposes in-process
-// registry commands through native OS shells with zero per-binary wiring.
+// Intercept shim link invocations before main() runs so every host binary
+// exposes its CommandRegistry to native OS shells, tmux PTYs, and subprocesses.
 func init() {
 	if os.Getenv(bridgeAddrEnv) == "" || os.Getenv(bridgeTokenEnv) == "" {
 		return
 	}
-	binDir := os.Getenv(bridgeBinDirEnv)
-	if binDir == "" {
-		return
-	}
-	if cmd, ok := isShimInvocation(binDir); ok {
-		os.Exit(runShimClient(cmd))
+	if binDir := os.Getenv(bridgeBinDirEnv); binDir != "" {
+		if cmd, ok := isShimInvocation(binDir); ok {
+			os.Exit(runShimClient(cmd))
+		}
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Framing & stateless shim client
-// ---------------------------------------------------------------------------
-
-type lockedConn struct {
+type frameConn struct {
 	mu   sync.Mutex
 	conn net.Conn
 }
 
-func (c *lockedConn) send(kind byte, payload []byte) error {
+func (c *frameConn) send(kind byte, payload []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var hdr [5]byte
@@ -115,12 +105,12 @@ func readFrame(r io.Reader) (byte, []byte, error) {
 	if size > bridgeMaxFrameSize {
 		return 0, nil, fmt.Errorf("bridge frame too large: %d", size)
 	}
-	var payload []byte
-	if size > 0 {
-		payload = make([]byte, size)
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return 0, nil, err
-		}
+	if size == 0 {
+		return hdr[0], nil, nil
+	}
+	payload := make([]byte, size)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return 0, nil, err
 	}
 	return hdr[0], payload, nil
 }
@@ -148,7 +138,7 @@ func runShimClient(command string) int {
 	}
 	defer conn.Close()
 
-	lc := &lockedConn{conn: conn}
+	fc := &frameConn{conn: conn}
 	cwd, _ := os.Getwd()
 	reqBytes, err := json.Marshal(bridgeRequest{
 		Token:     os.Getenv(bridgeTokenEnv),
@@ -158,7 +148,7 @@ func runShimClient(command string) int {
 		Env:       os.Environ(),
 		ContextID: os.Getenv(bridgeCtxEnv),
 	})
-	if err != nil || lc.send(frameReq, reqBytes) != nil {
+	if err != nil || fc.send(frameReq, reqBytes) != nil {
 		fmt.Fprintf(os.Stderr, "cyber command bridge request failed\n")
 		return 125
 	}
@@ -168,12 +158,12 @@ func runShimClient(command string) int {
 	defer signal.Stop(sigCh)
 	go func() {
 		if _, ok := <-sigCh; ok {
-			_ = lc.send(frameCancel, nil)
+			_ = fc.send(frameCancel, nil)
 			_ = conn.Close()
 		}
 	}()
-	go streamShimStdin(lc)
 
+	var stdinOnce sync.Once
 	reader := bufio.NewReader(conn)
 	for {
 		kind, payload, err := readFrame(reader)
@@ -181,10 +171,13 @@ func runShimClient(command string) int {
 			return 125
 		}
 		switch kind {
+		case frameStdinPull:
+			// Pull stdin only when the host command reads from it, so commands
+			// inside a shell `while read` loop do not steal unread lines.
+			stdinOnce.Do(func() { go streamShimStdin(fc) })
 		case frameStdout:
 			if _, werr := os.Stdout.Write(payload); werr != nil {
-				// Downstream closed the pipe (e.g. `head -n 5` / `Select-Object -First 3`).
-				_ = lc.send(frameCancel, nil)
+				_ = fc.send(frameCancel, nil)
 				return 141
 			}
 		case frameStderr:
@@ -200,27 +193,23 @@ func runShimClient(command string) int {
 	}
 }
 
-func streamShimStdin(lc *lockedConn) {
+func streamShimStdin(fc *frameConn) {
 	if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
-		_ = lc.send(frameStdinEOF, nil)
+		_ = fc.send(frameStdinEOF, nil)
 		return
 	}
 	buf := make([]byte, bridgeChunkSize)
 	for {
 		n, err := os.Stdin.Read(buf)
-		if n > 0 && lc.send(frameStdin, buf[:n]) != nil {
+		if n > 0 && fc.send(frameStdin, buf[:n]) != nil {
 			return
 		}
 		if err != nil {
-			_ = lc.send(frameStdinEOF, nil)
+			_ = fc.send(frameStdinEOF, nil)
 			return
 		}
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Host-side CommandBridge server & persistent shim link directory
-// ---------------------------------------------------------------------------
 
 type bridgeContext struct {
 	ctx       context.Context
@@ -233,13 +222,11 @@ type bridgeContext struct {
 }
 
 // CommandBridge exposes in-process CommandRegistry entries to real OS shells
-// and child processes via a persistent loopback TCP server and a reusable
-// on-disk shim link directory.
+// and child processes via a loopback TCP server and reusable shim links on PATH.
 type CommandBridge struct {
 	workDir  string
 	registry coretool.CommandExecutor
 	exePath  string
-	exeFP    string
 	listener net.Listener
 	addr     string
 	token    string
@@ -282,7 +269,6 @@ func NewCommandBridge(workDir string, registry coretool.CommandExecutor) (*Comma
 		workDir:  workDir,
 		registry: registry,
 		exePath:  exePath,
-		exeFP:    executableFingerprint(exePath),
 		listener: listener,
 		addr:     listener.Addr().String(),
 		token:    randomHex(16),
@@ -296,15 +282,13 @@ func NewCommandBridge(workDir string, registry coretool.CommandExecutor) (*Comma
 	return b, nil
 }
 
-// Sync ensures the persistent shim directory matches the given visible command
-// names. If the executable and command set are unchanged across invocations or
-// process restarts, existing links on disk are reused with zero writes.
+// Sync ensures the reusable shim directory on disk matches names.
 func (b *CommandBridge) Sync(names []string) (string, error) {
 	if b == nil {
 		return "", nil
 	}
 	filtered := filterBridgeCommandNames(names)
-	key := commandSetHash(filtered)
+	key := shimDirKey(b.exePath, filtered)
 
 	b.syncMu.Lock()
 	defer b.syncMu.Unlock()
@@ -312,26 +296,21 @@ func (b *CommandBridge) Sync(names []string) (string, error) {
 		return b.binDir, nil
 	}
 
-	base := persistentShimBase(b.workDir, b.exePath)
-	dir := filepath.Join(base, b.exeFP+"-"+key)
+	dir := filepath.Join(persistentShimBase(b.workDir, b.exePath), key)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", fmt.Errorf("create persistent shim dir: %w", err)
+		return "", fmt.Errorf("create shim dir: %w", err)
 	}
 	for _, name := range filtered {
 		if err := linkShim(b.exePath, dir, name); err != nil {
 			return "", fmt.Errorf("link shim %s: %w", name, err)
 		}
 	}
-	now := time.Now()
-	_ = os.Chtimes(dir, now, now)
-
 	b.binDir = dir
 	b.syncedKey = key
-	pruneShimsOnce.Do(func() { go pruneStaleShimDirs(base, filepath.Base(dir)) })
 	return dir, nil
 }
 
-// BinDir returns the currently synced persistent shim directory, if any.
+// BinDir returns the currently synced shim directory, if any.
 func (b *CommandBridge) BinDir() string {
 	if b == nil {
 		return ""
@@ -341,8 +320,8 @@ func (b *CommandBridge) BinDir() string {
 	return b.binDir
 }
 
-// RegisterContext binds a managed execution's processCtx so shims invoked
-// inside its shell inherit invocation metadata, hooks, and cancellation.
+// RegisterContext binds one managed shell execution so shim calls inherit its
+// context, hooks, session ID, and egress route.
 func (b *CommandBridge) RegisterContext(ctx context.Context, execution *coretool.Execution) string {
 	if b == nil || ctx == nil {
 		return ""
@@ -362,9 +341,8 @@ func (b *CommandBridge) RegisterContext(ctx context.Context, execution *coretool
 	return id
 }
 
-// DrainContext closes admission for ctxID, waits briefly for in-flight bridge
-// calls (e.g. broken-pipe stages) to finish, then cancels and drains any
-// abandoned background commands still running under it.
+// DrainContext closes admission for id, allows in-flight pipeline stages to
+// finish briefly, then cancels and waits for any abandoned background commands.
 func (b *CommandBridge) DrainContext(id string) bool {
 	if b == nil || id == "" {
 		return false
@@ -400,8 +378,7 @@ func (b *CommandBridge) DrainContext(id string) bool {
 	}
 }
 
-// Env returns environment overrides that prepend the persistent shim directory
-// to PATH and inject bridge connection variables.
+// Env prepends the shim directory to PATH and injects bridge IPC variables.
 func (b *CommandBridge) Env(base []string, ctxID string) []string {
 	if b == nil {
 		return base
@@ -422,20 +399,19 @@ func (b *CommandBridge) Env(base []string, ctxID string) []string {
 	if binDir != "" {
 		merged = prependPathEnv(merged, binDir)
 	}
-	// Avoid Go's -race runtime 1s default atexit sleep on every short-lived shim
-	// process exit while keeping full race detection enabled.
+	// Avoid Go's -race runtime 1s default atexit sleep on short-lived shim exits.
 	if gorace := lookupEnvValue(merged, "GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
-		if gorace == "" {
-			merged = mergeEnv(merged, []string{"GORACE=atexit_sleep_ms=0"})
-		} else {
-			merged = mergeEnv(merged, []string{"GORACE=" + gorace + " atexit_sleep_ms=0"})
+		val := "atexit_sleep_ms=0"
+		if gorace != "" {
+			val = gorace + " " + val
 		}
+		merged = mergeEnv(merged, []string{"GORACE=" + val})
 	}
 	return merged
 }
 
 // Close shuts down the loopback server and active connections while leaving the
-// persistent shim directory on disk for instant reuse on next startup.
+// reusable shim directory on disk.
 func (b *CommandBridge) Close() {
 	if b == nil {
 		return
@@ -477,29 +453,29 @@ func (b *CommandBridge) serve() {
 }
 
 func (b *CommandBridge) acquireContext(id string) (context.Context, *coretool.Execution, func(), bool) {
-	if id != "" {
-		b.ctxMu.RLock()
-		entry := b.contexts[id]
-		b.ctxMu.RUnlock()
-		if entry != nil {
-			entry.mu.Lock()
-			if entry.closed {
-				entry.mu.Unlock()
-				return nil, nil, nil, false
-			}
-			entry.active++
-			entry.wg.Add(1)
-			entry.mu.Unlock()
-			release := func() {
-				entry.mu.Lock()
-				entry.active--
-				entry.mu.Unlock()
-				entry.wg.Done()
-			}
-			return entry.ctx, entry.execution, release, true
-		}
+	if id == "" {
+		return b.ctx, nil, func() {}, true
 	}
-	return b.ctx, nil, func() {}, true
+	b.ctxMu.RLock()
+	entry := b.contexts[id]
+	b.ctxMu.RUnlock()
+	if entry == nil {
+		return b.ctx, nil, func() {}, true
+	}
+	entry.mu.Lock()
+	if entry.closed {
+		entry.mu.Unlock()
+		return nil, nil, nil, false
+	}
+	entry.active++
+	entry.wg.Add(1)
+	entry.mu.Unlock()
+	return entry.ctx, entry.execution, func() {
+		entry.mu.Lock()
+		entry.active--
+		entry.mu.Unlock()
+		entry.wg.Done()
+	}, true
 }
 
 func (b *CommandBridge) handle(conn net.Conn) {
@@ -509,24 +485,21 @@ func (b *CommandBridge) handle(conn net.Conn) {
 		return
 	}
 	var req bridgeRequest
-	if err := json.Unmarshal(payload, &req); err != nil {
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(b.token)) != 1 {
+	if err := json.Unmarshal(payload, &req); err != nil || subtle.ConstantTimeCompare([]byte(req.Token), []byte(b.token)) != 1 {
 		return
 	}
 
-	lc := &lockedConn{conn: conn}
+	fc := &frameConn{conn: conn}
 	if !validBridgeCommandName(req.Command) {
-		_ = lc.send(frameStderr, []byte("invalid command name\n"))
-		_ = lc.send(frameExit, []byte{126})
+		_ = fc.send(frameStderr, []byte("invalid command name\n"))
+		_ = fc.send(frameExit, []byte{126})
 		halfCloseConn(conn, nil)
 		return
 	}
 
 	baseCtx, parentExec, releaseCtx, admitted := b.acquireContext(req.ContextID)
 	if !admitted {
-		_ = lc.send(frameExit, []byte{130})
+		_ = fc.send(frameExit, []byte{130})
 		halfCloseConn(conn, nil)
 		return
 	}
@@ -547,7 +520,7 @@ func (b *CommandBridge) handle(conn net.Conn) {
 			}
 			switch k {
 			case frameStdin:
-				_, _ = pw.Write(data) // keep draining even if command closed stdin early
+				_, _ = pw.Write(data)
 			case frameStdinEOF:
 				_ = pw.Close()
 			case frameCancel:
@@ -565,29 +538,32 @@ func (b *CommandBridge) handle(conn net.Conn) {
 	if dir == "" {
 		dir = b.workDir
 	}
-	stdout := &bridgeStreamWriter{lc: lc, kind: frameStdout}
-	stderr := &bridgeStreamWriter{lc: lc, kind: frameStderr}
+	stdout := &bridgeStreamWriter{fc: fc, kind: frameStdout}
+	stderr := &bridgeStreamWriter{fc: fc, kind: frameStderr}
+	stdin := &lazyStdinReader{pull: func() { _ = fc.send(frameStdinPull, nil) }, r: pr}
 	child := &coretool.Execution{
 		ID: sessionID, Dir: dir, Env: req.Env, EnvComplete: true,
-		Stdin: pr, Stdout: stdout, Stderr: stderr,
+		Stdin: stdin, Stdout: stdout, Stderr: stderr,
 	}
 	if parentExec != nil {
 		child.Route = parentExec.Route
 		child.OnBackground = parentExec.OnBackground
 	}
 
-	_, runErr := coretool.RunCommand(callCtx, b.registry, append([]string{req.Command}, req.Args...), child)
+	var runErr error
+	if b.registry != nil && b.registry.Has(req.Command) {
+		_, runErr = b.registry.Run(callCtx, append([]string{req.Command}, req.Args...), child)
+	} else {
+		runErr = fmt.Errorf("%s: %w", req.Command, exec.ErrNotFound)
+	}
 	_ = pr.Close()
 
-	code := bridgeExitCode(runErr, callCtx, stderr)
-	_ = lc.send(frameExit, []byte{byte(code)})
+	_ = fc.send(frameExit, []byte{byte(bridgeExitCode(runErr, callCtx, stderr))})
 	halfCloseConn(conn, readDone)
 }
 
 func halfCloseConn(conn net.Conn, readDone <-chan struct{}) {
-	// Graceful TCP half-close sends FIN and lets the client drain stdout+exit
-	// before closing, preventing Windows Winsock TCP RST when client frames
-	// remain unread in the kernel buffer.
+	// Send TCP FIN so Windows Winsock lets the shim drain stdout+exit before close.
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.CloseWrite()
 		_ = tc.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -597,8 +573,19 @@ func halfCloseConn(conn net.Conn, readDone <-chan struct{}) {
 	}
 }
 
+type lazyStdinReader struct {
+	once sync.Once
+	pull func()
+	r    io.Reader
+}
+
+func (l *lazyStdinReader) Read(p []byte) (int, error) {
+	l.once.Do(l.pull)
+	return l.r.Read(p)
+}
+
 type bridgeStreamWriter struct {
-	lc   *lockedConn
+	fc   *frameConn
 	kind byte
 }
 
@@ -606,7 +593,7 @@ func (w *bridgeStreamWriter) Write(data []byte) (int, error) {
 	total := 0
 	for len(data) > 0 {
 		n := min(len(data), bridgeChunkSize)
-		if err := w.lc.send(w.kind, data[:n]); err != nil {
+		if err := w.fc.send(w.kind, data[:n]); err != nil {
 			return total, err
 		}
 		total += n
@@ -680,22 +667,17 @@ func validBridgeCommandName(name string) bool {
 	return true
 }
 
-func executableFingerprint(exePath string) string {
+func shimDirKey(exePath string, sortedNames []string) string {
 	h := sha256.New()
 	_, _ = io.WriteString(h, exePath)
 	if info, err := os.Stat(exePath); err == nil {
 		_, _ = fmt.Fprintf(h, "|%d|%d", info.Size(), info.ModTime().UnixNano())
 	}
-	return hex.EncodeToString(h.Sum(nil))[:12]
-}
-
-func commandSetHash(sortedNames []string) string {
-	h := sha256.New()
 	for _, name := range sortedNames {
-		_, _ = io.WriteString(h, name)
 		_, _ = h.Write([]byte{0})
+		_, _ = io.WriteString(h, name)
 	}
-	return hex.EncodeToString(h.Sum(nil))[:12]
+	return hex.EncodeToString(h.Sum(nil))[:24]
 }
 
 func isEphemeralTestBinary(exePath string) bool {
@@ -711,31 +693,11 @@ func userCacheOrTemp() string {
 	return os.TempDir()
 }
 
-func pruneStaleShimDirs(base, keep string) {
-	entries, err := os.ReadDir(base)
-	if err != nil {
-		return
-	}
-	cutoff := time.Now().Add(-shimStaleAge)
-	for _, entry := range entries {
-		if !entry.IsDir() || entry.Name() == keep {
-			continue
-		}
-		if info, err := entry.Info(); err == nil && info.ModTime().Before(cutoff) {
-			_ = os.RemoveAll(filepath.Join(base, entry.Name()))
-		}
-	}
-}
-
 func randomHex(nBytes int) string {
 	b := make([]byte, nBytes)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
-
-// ---------------------------------------------------------------------------
-// Environment helpers
-// ---------------------------------------------------------------------------
 
 func envKey(key string) string {
 	if runtime.GOOS == "windows" {

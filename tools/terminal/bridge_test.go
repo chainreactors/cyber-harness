@@ -3,12 +3,16 @@ package terminal
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -282,160 +286,352 @@ func TestManagerOpenersInheritBridgeCommands(t *testing.T) {
 	}
 }
 
-func TestPersistentTmuxShellReusesWorkerAndIsolatesState(t *testing.T) {
-	if !supportsPersistentShell(DetectShell()) {
-		t.Skip("active shell does not use persistent worker: " + DetectShell().Kind)
-	}
-	bash, _, _ := newAdapterTestBash(t)
-	bash.WarmShell()
-	deadline := time.Now().Add(5 * time.Second)
-	for bash.PersistentShellCount() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	pids := bash.persistentShellPIDs()
-	if len(pids) != 1 || pids[0] <= 0 {
-		t.Fatalf("WarmShell did not park 1 real OS shell worker: pids=%v", pids)
-	}
-	workerPID := pids[0]
-	// Idle pooled shells must not pollute procbus.Manager or `tmux ls`.
-	if got := bash.Manager().List(); len(got) != 0 {
-		t.Fatalf("procbus.Manager leaked idle shell worker: %+v", got)
-	}
-	tmux := NewTmuxCommand(bash)
-	var lsOut bytes.Buffer
-	if _, err := tmux.Run(t.Context(), &coretool.Execution{Args: []string{"ls"}, Stdout: &lsOut}); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(lsOut.String(), "no server running") {
-		t.Fatalf("tmux ls should stay empty, got %q", lsOut.String())
-	}
-
-	// Run multiple commands (including `exit 7` and env/cwd mutation) and verify
-	// the exact same parked OS shell PID is reused and isolates state.
-	info, out := runAdapterCommand(t, bash, t.Context(), "memory_echo init | memory_upper", bash.workDir)
-	if info.ExitStatus() != 0 || shellOutput(out) != "INIT" || info.Proc == nil || info.Proc.PID != workerPID {
-		t.Fatalf("initial command failed or did not reuse parked PID %d: exit=%d out=%q proc=%+v", workerPID, info.ExitStatus(), out, info.Proc)
-	}
-	info, _ = runAdapterCommand(t, bash, t.Context(), "export LEAK_VAR=bad; cd /; exit 7", bash.workDir)
-	if info.ExitStatus() != 7 || info.Proc == nil || info.Proc.PID != workerPID {
-		t.Fatalf("exit 7 failed: exit=%d proc=%+v", info.ExitStatus(), info.Proc)
-	}
-	info, out = runAdapterCommand(t, bash, t.Context(), `printf '%s|%s' "${LEAK_VAR:-clean}" "$(pwd)"`, bash.workDir)
-	if info.ExitStatus() != 0 || !strings.HasPrefix(shellOutput(out), "clean|") || info.Proc == nil || info.Proc.PID != workerPID {
-		t.Fatalf("state leaked across persistent shell runs: exit=%d out=%q proc=%+v", info.ExitStatus(), out, info.Proc)
-	}
-	info, out = runAdapterCommand(t, bash, t.Context(), "memory_echo reused | memory_upper", bash.workDir)
-	if info.ExitStatus() != 0 || shellOutput(out) != "REUSED" || info.Proc == nil || info.Proc.PID != workerPID {
-		t.Fatalf("reused command failed: exit=%d out=%q proc=%+v", info.ExitStatus(), out, info.Proc)
-	}
-	if after := bash.persistentShellPIDs(); len(after) != 1 || after[0] != workerPID {
-		t.Fatalf("persistent worker was not returned to pool: before=%d after=%v", workerPID, after)
-	}
-}
-
-func TestPersistentTmuxShellRecoversAfterCancel(t *testing.T) {
+func TestNativeShellIsolatesStateAndRecoversAfterCancel(t *testing.T) {
 	if !DetectShell().POSIX {
 		t.Skip("POSIX shell unavailable")
 	}
 	bash, _, _ := newAdapterTestBash(t)
+
+	// Mutations and non-zero exits stay scoped to one OS shell execution.
+	info, _ := runAdapterCommand(t, bash, t.Context(), "export LEAK_VAR=bad; cd /; exit 7", bash.workDir)
+	if info.ExitStatus() != 7 {
+		t.Fatalf("exit 7 returned %d", info.ExitStatus())
+	}
+	info, out := runAdapterCommand(t, bash, t.Context(), `printf '%s|%s' "${LEAK_VAR:-clean}" "$(pwd)"`, bash.workDir)
+	if info.ExitStatus() != 0 || !strings.HasPrefix(shellOutput(out), "clean|") {
+		t.Fatalf("state leaked across shell runs: exit=%d out=%q", info.ExitStatus(), out)
+	}
+
+	// Timeout / cancellation tears down the process tree without affecting subsequent commands.
 	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 	defer cancel()
 	_, _ = bash.RunForeground(ctx, "sleep 30", Options{})
 
-	// Next command must seamlessly spawn a fresh persistent worker.
-	info, out := runAdapterCommand(t, bash, t.Context(), "memory_echo recovered | memory_upper", bash.workDir)
+	info, out = runAdapterCommand(t, bash, t.Context(), "memory_echo recovered | memory_upper", bash.workDir)
 	if info.ExitStatus() != 0 || shellOutput(out) != "RECOVERED" {
 		t.Fatalf("recovery after cancel failed: exit=%d out=%q", info.ExitStatus(), out)
 	}
 }
 
-func TestPersistentTmuxSchedulerAutoScalesWithoutBlocking(t *testing.T) {
-	if !DetectShell().POSIX {
-		t.Skip("POSIX shell unavailable")
-	}
-	bash, _, state := newAdapterTestBash(t)
-	bash.WarmShell()
-
-	// Wait until the parked shell session is ready and capture its PID.
-	deadline := time.Now().Add(5 * time.Second)
-	for bash.PersistentShellCount() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	pids := bash.persistentShellPIDs()
-	if len(pids) != 1 || pids[0] <= 0 {
-		t.Fatalf("expected parked shell with real PID, got %v", pids)
-	}
-	parkedPID := pids[0]
-
-	// 1. Start a blocking command on the parked session (occupies parkedPID).
-	ctx1, cancel1 := context.WithCancel(t.Context())
-	defer cancel1()
-	exec1, err := bash.Start(ctx1, "memory_wait", Options{})
-	if err != nil {
+func TestTmuxDirectPipelineAndNestedBridge(t *testing.T) {
+	bash, reg, state := newAdapterTestBash(t)
+	tmux := NewTmuxCommand(bash)
+	if _, err := reg.Add(coretool.Command{Name: "tmux", Usage: tmux.Usage, Run: tmux.Run}); err != nil {
 		t.Fatal(err)
 	}
-	if info1, ok := exec1.Session(); !ok || info1.Proc == nil || info1.Proc.PID != parkedPID {
-		t.Fatalf("expected first command to reuse parked session PID %d, got %+v", parkedPID, info1)
+
+	// 1. tmux new-session -d directly running a compound built-in pipeline
+	if _, err := tmux.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"new-session", "-d", "-s", "direct-pipe", "memory_echo alpha beta | memory_upper"},
+		Stdout: io.Discard,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-bash.Manager().Done("direct-pipe"):
+	case <-time.After(10 * time.Second):
+		t.Fatalf("direct-pipe did not finish: %q", bash.Manager().PeekOrEmpty("direct-pipe", 40))
+	}
+	var capOut bytes.Buffer
+	if _, err := tmux.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"capture-pane", "-t", "direct-pipe"},
+		Stdout: &capOut,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(capOut.String(), "ALPHA BETA") {
+		t.Fatalf("capture-pane direct-pipe = %q", capOut.String())
+	}
+
+	// 2. tmux new-session -d running a blocking built-in, interrupted via tmux send-keys C-c
+	if _, err := tmux.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"new-session", "-d", "-s", "wait-cc", "memory_wait"},
+		Stdout: io.Discard,
+	}); err != nil {
+		t.Fatal(err)
 	}
 	select {
 	case <-state.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("blocking command did not start")
+	case <-time.After(10 * time.Second):
+		t.Fatal("wait-cc built-in did not start")
 	}
-
-	// 2. While command 1 is still blocking, command 2 must NOT block: the
-	// scheduler must auto-spawn/use a second real session immediately.
-	t2 := time.Now()
-	info2, out2 := runAdapterCommand(t, bash, t.Context(), "printf nonblocking", bash.workDir)
-	elapsed2 := time.Since(t2)
-	if info2.ExitStatus() != 0 || shellOutput(out2) != "nonblocking" {
-		t.Fatalf("concurrent command failed: exit=%d out=%q", info2.ExitStatus(), out2)
-	}
-	if info2.Proc == nil || info2.Proc.PID <= 0 || info2.Proc.PID == parkedPID {
-		t.Fatalf("concurrent command did not run on a distinct real session: cmd1PID=%d cmd2=%+v", parkedPID, info2)
-	}
-	if elapsed2 > 2*time.Second {
-		t.Fatalf("concurrent command appears to have blocked: elapsed=%v", elapsed2)
-	}
-
-	// 3. After command 2 completes, its session is parked idle; command 3 must
-	// reuse command 2's PID instantly while command 1 is STILL blocked!
-	info3, out3 := runAdapterCommand(t, bash, t.Context(), "memory_echo reused2 | memory_upper", bash.workDir)
-	if info3.ExitStatus() != 0 || shellOutput(out3) != "REUSED2" {
-		t.Fatalf("third command failed: exit=%d out=%q", info3.ExitStatus(), out3)
-	}
-	if info3.Proc == nil || info3.Proc.PID != info2.Proc.PID {
-		t.Fatalf("third command did not reuse idle second session: want PID %d, got %+v", info2.Proc.PID, info3)
-	}
-
-	// 4. Interrupt command 1 via tmux send-keys C-c and confirm it stops promptly.
-	tmux := NewTmuxCommand(bash)
 	if _, err := tmux.Run(t.Context(), &coretool.Execution{
-		Args:   []string{"send-keys", "-t", exec1.ID, "C-c"},
+		Args:   []string{"send-keys", "-t", "wait-cc", "C-c"},
 		Stdout: io.Discard,
 	}); err != nil {
-		t.Fatalf("tmux send-keys C-c: %v", err)
+		t.Fatal(err)
 	}
 	select {
-	case <-bash.Manager().Done(exec1.ID):
-	case <-time.After(5 * time.Second):
-		t.Fatal("command 1 did not stop after tmux send-keys C-c")
+	case <-state.canceled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("tmux send-keys C-c did not cancel host built-in")
+	}
+	select {
+	case <-bash.Manager().Done("wait-cc"):
+	case <-time.After(10 * time.Second):
+		t.Fatal("wait-cc session did not exit after C-c")
+	}
+
+	// 3. Nested tmux invocation running inside a detached tmux session via bridge
+	if _, err := tmux.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"new-session", "-d", "-s", "nested-tmux", "tmux capture-pane -t direct-pipe --full"},
+		Stdout: io.Discard,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-bash.Manager().Done("nested-tmux"):
+	case <-time.After(10 * time.Second):
+		t.Fatalf("nested-tmux did not finish: %q", bash.Manager().PeekOrEmpty("nested-tmux", 40))
+	}
+	if out := bash.Manager().PeekOrEmpty("nested-tmux", 40); !strings.Contains(out, "ALPHA BETA") {
+		t.Fatalf("nested tmux via bridge output = %q", out)
 	}
 }
 
-func TestPersistentTmuxWarmupJoinAvoidsDoubleBoot(t *testing.T) {
+func TestManagerShellOpenerInheritsBridgeCommands(t *testing.T) {
+	bash, _, _ := newAdapterTestBash(t)
+	opener := bash.Manager().Openers()["shell"]
+	if opener == nil {
+		t.Fatal("shell opener missing")
+	}
+	res, err := opener(t.Context(), proc.OpenSpec{
+		Kind: "shell",
+		Name: "web-shell-bridge",
+	})
+	if err != nil {
+		t.Skipf("interactive shell opener unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = bash.Manager().Kill(res.Info.ID) })
+
+	enter := "\n"
+	if res.Info.Shape == proc.ShapeTTY {
+		enter = "\r"
+	}
+	cmd := "memory_echo from-web-shell | memory_upper" + enter + "exit" + enter
+	if err := bash.Manager().Write(res.Info.ID, []byte(cmd)); err != nil {
+		t.Fatalf("write to shell opener: %v", err)
+	}
+	select {
+	case <-bash.Manager().Done(res.Info.ID):
+	case <-time.After(15 * time.Second):
+		t.Fatalf("shell opener did not exit: %q", bash.Manager().PeekOrEmpty(res.Info.ID, 40))
+	}
+	if out := bash.Manager().PeekOrEmpty(res.Info.ID, 40); !strings.Contains(out, "FROM-WEB-SHELL") {
+		t.Fatalf("Web PTY shell opener could not invoke bridge command: %q", out)
+	}
+}
+
+func TestPOSIXShAndComplexShellScenarios(t *testing.T) {
+	shBin, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh unavailable")
+	}
+	shells := []ShellInfo{{Kind: "sh", Binary: shBin, POSIX: true}}
+	if detected := DetectShell(); detected.Kind == "bash" && detected.Binary != "" {
+		shells = append(shells, detected)
+	}
+
+	const largeChunks = 160
+	largeLine := strings.Repeat("0123456789abcdef", 64) + "\n" // 1025 bytes
+	var wantLargeSum string
+	{
+		h := sha256.New()
+		for i := 0; i < largeChunks; i++ {
+			_, _ = io.WriteString(h, largeLine)
+		}
+		wantLargeSum = hex.EncodeToString(h.Sum(nil))
+	}
+
+	for _, sh := range shells {
+		t.Run(sh.Kind, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "work dir 中文")
+			if err := os.MkdirAll(root, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			reg, _ := loadTestRegistry(t, commandBatch(
+				coretool.Command{Name: "memory_echo", Run: func(_ context.Context, e *coretool.Execution) (any, error) {
+					fmt.Fprintln(e.Stdout, strings.Join(e.Args, " "))
+					return nil, nil
+				}},
+				coretool.Command{Name: "memory_upper", Run: func(_ context.Context, e *coretool.Execution) (any, error) {
+					data, err := io.ReadAll(e.Stdin)
+					if err != nil {
+						return nil, err
+					}
+					_, err = e.Stdout.Write(bytes.ToUpper(data))
+					return nil, err
+				}},
+				coretool.Command{Name: "memory_mix", Run: func(_ context.Context, e *coretool.Execution) (any, error) {
+					fmt.Fprintln(e.Stdout, "OUT:1")
+					fmt.Fprintln(e.Stderr, "ERR:1")
+					fmt.Fprintln(e.Stdout, "OUT:2")
+					fmt.Fprintln(e.Stderr, "ERR:2")
+					return nil, nil
+				}},
+				coretool.Command{Name: "memory_sep", Run: func(_ context.Context, e *coretool.Execution) (any, error) {
+					// Emit raw 0x1e bytes alongside text to verify sentinelReader does not false-trigger.
+					_, err := e.Stdout.Write([]byte("before\x1emiddle\x1e__CYBER_FAKE__\x1eafter\n"))
+					return nil, err
+				}},
+				coretool.Command{Name: "memory_large", Run: func(_ context.Context, e *coretool.Execution) (any, error) {
+					for i := 0; i < largeChunks; i++ {
+						if _, err := io.WriteString(e.Stdout, largeLine); err != nil {
+							return nil, err
+						}
+					}
+					return nil, nil
+				}},
+				coretool.Command{Name: "memory_pwd", Run: func(_ context.Context, e *coretool.Execution) (any, error) {
+					fmt.Fprintln(e.Stdout, filepath.Base(e.Dir))
+					return nil, nil
+				}},
+			))
+			bash := NewBashTool(root, 20, nil).WithShell(sh)
+			bash.SetCommandRegistry(reg)
+			defer bash.Close()
+
+			// 1. Workdir with spaces + CJK
+			info, out := runAdapterCommand(t, bash, t.Context(), "memory_pwd", root)
+			if info.ExitStatus() != 0 || shellOutput(out) != "work dir 中文" {
+				t.Fatalf("space/CJK workdir: exit=%d out=%q", info.ExitStatus(), out)
+			}
+
+			// 2. Multi-line here-doc with quotes, $, backslashes, blank lines
+			heredocScript := "memory_upper <<'EOF'\nline 1 $HOME 'single' \"double\" \\slash\n\nline 3 中文\nEOF"
+			info, out = runAdapterCommand(t, bash, t.Context(), heredocScript, root)
+			wantHeredoc := "LINE 1 $HOME 'SINGLE' \"DOUBLE\" \\SLASH\n\nLINE 3 中文"
+			if info.ExitStatus() != 0 || shellOutput(out) != wantHeredoc {
+				t.Fatalf("heredoc: exit=%d out=%q want=%q", info.ExitStatus(), out, wantHeredoc)
+			}
+
+			// 3. while-read loop + shell function + command substitution + trap EXIT
+			complexScript := `
+fn() {
+  memory_echo "$1" | memory_upper
+}
+trap 'memory_echo done-trap' EXIT
+printf 'one\ntwo\nthree\n' | while IFS= read -r item; do
+  val=$(fn "$item")
+  printf '[%s]\n' "$val"
+done
+`
+			info, out = runAdapterCommand(t, bash, t.Context(), complexScript, root)
+			wantComplex := "[ONE]\n[TWO]\n[THREE]\ndone-trap"
+			if info.ExitStatus() != 0 || shellOutput(out) != wantComplex {
+				t.Fatalf("loop+func+trap: exit=%d out=%q want=%q", info.ExitStatus(), out, wantComplex)
+			}
+
+			// 4. Separate stdout/stderr + 2>&1 redirection
+			var stdoutBuf, stderrBuf bytes.Buffer
+			execMix, err := bash.RunForeground(t.Context(), "memory_mix", Options{
+				WorkDir: root,
+				Stdout:  &stdoutBuf,
+				Stderr:  &stderrBuf,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s, _ := execMix.Session(); s.ExitStatus() != 0 || shellOutput(stdoutBuf.String()) != "OUT:1\nOUT:2" || shellOutput(stderrBuf.String()) != "ERR:1\nERR:2" {
+				t.Fatalf("stdout/stderr split: exit=%d out=%q err=%q", s.ExitStatus(), stdoutBuf.String(), stderrBuf.String())
+			}
+
+			// 5. Raw 0x1e sentinel-like bytes in payload must pass through intact
+			var sepOut bytes.Buffer
+			execSep, err := bash.RunForeground(t.Context(), "memory_sep", Options{WorkDir: root, Stdout: &sepOut})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s, _ := execSep.Session(); s.ExitStatus() != 0 || sepOut.String() != "before\x1emiddle\x1e__CYBER_FAKE__\x1eafter\n" {
+				t.Fatalf("sentinel byte payload corrupted: exit=%d out=%q", s.ExitStatus(), sepOut.String())
+			}
+
+			// 6. Large streaming output (>160 KiB) lossless verification
+			var largeOut bytes.Buffer
+			execLarge, err := bash.RunForeground(t.Context(), "memory_large", Options{WorkDir: root, Stdout: &largeOut})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotSum := sha256.Sum256(largeOut.Bytes())
+			if s, _ := execLarge.Session(); s.ExitStatus() != 0 || hex.EncodeToString(gotSum[:]) != wantLargeSum {
+				t.Fatalf("large stream mismatch: exit=%d bytes=%d got=%s want=%s",
+					s.ExitStatus(), largeOut.Len(), hex.EncodeToString(gotSum[:]), wantLargeSum)
+			}
+
+			// 7. Oversized script (> maxInlineScriptBytes) via nativeShellAttachment temp-script path
+			pad := strings.Repeat("# padding-comment-line-to-exceed-inline-script-threshold\n", (maxInlineScriptBytes()/56)+4)
+			bigScript := pad + "memory_echo oversized-ok | memory_upper\n"
+			var bigOut bytes.Buffer
+			execBig, err := bash.RunForeground(t.Context(), bigScript, Options{
+				WorkDir: root,
+				Stdin:   strings.NewReader(""), // exercises nativeShellAttachment + temp script
+				Stdout:  &bigOut,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s, _ := execBig.Session(); s.ExitStatus() != 0 || shellOutput(bigOut.String()) != "OVERSIZED-OK" {
+				t.Fatalf("oversized script: exit=%d out=%q", s.ExitStatus(), bigOut.String())
+			}
+		})
+	}
+}
+
+func TestBridgeBurstConcurrencyAndDynamicRegistry(t *testing.T) {
 	if !DetectShell().POSIX {
 		t.Skip("POSIX shell unavailable")
 	}
-	bash, _, _ := newAdapterTestBash(t)
-	// Fire WarmShell() and immediately run a fast command before WarmShell completes.
-	bash.WarmShell()
-	info, out := runAdapterCommand(t, bash, t.Context(), "printf joined", bash.workDir)
-	if info.ExitStatus() != 0 || shellOutput(out) != "joined" {
-		t.Fatalf("warmup join failed: exit=%d out=%q", info.ExitStatus(), out)
+	bash, reg, _ := newAdapterTestBash(t)
+
+	// 1. Burst concurrency: 8 simultaneous pipelines over the shared CommandBridge
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cmd := fmt.Sprintf("memory_echo burst-%d | memory_upper", idx)
+			var out bytes.Buffer
+			ex, err := bash.RunForeground(t.Context(), cmd, Options{Stdout: &out})
+			if err != nil {
+				errs <- fmt.Errorf("worker %d: %w", idx, err)
+				return
+			}
+			info, _ := ex.Session()
+			want := fmt.Sprintf("BURST-%d", idx)
+			if info.ExitStatus() != 0 || shellOutput(out.String()) != want {
+				errs <- fmt.Errorf("worker %d: exit=%d out=%q want=%q", idx, info.ExitStatus(), out.String(), want)
+			}
+		}(i)
 	}
-	// Only 1 persistent shell session should have been created (joined, not doubled).
-	if pids := bash.persistentShellPIDs(); len(pids) != 1 || info.Proc == nil || pids[0] != info.Proc.PID {
-		t.Fatalf("expected warmup join to reuse single parked worker: pids=%v proc=%+v", pids, info.Proc)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	// 2. Dynamic command registration & retraction
+	handle, err := reg.Add(coretool.Command{
+		Name: "dyn_late",
+		Run: func(_ context.Context, e *coretool.Execution) (any, error) {
+			fmt.Fprintln(e.Stdout, "late:"+strings.Join(e.Args, ","))
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, out := runAdapterCommand(t, bash, t.Context(), "dyn_late a b | memory_upper", bash.workDir)
+	if info.ExitStatus() != 0 || shellOutput(out) != "LATE:A,B" {
+		t.Fatalf("dynamically added command failed: exit=%d out=%q", info.ExitStatus(), out)
+	}
+
+	if err := handle.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	info, _ = runAdapterCommand(t, bash, t.Context(), "dyn_late after-retract", bash.workDir)
+	if info.ExitStatus() == 0 {
+		t.Fatal("retracted command still succeeded")
 	}
 }

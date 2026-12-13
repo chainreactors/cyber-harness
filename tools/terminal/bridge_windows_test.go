@@ -26,7 +26,7 @@ func TestWindowsNativePwshAndCmdPipelines(t *testing.T) {
 
 	newTestBashForShell := func(t *testing.T, shell ShellInfo) (*BashTool, string) {
 		t.Helper()
-		dir := t.TempDir()
+		dir := filepath.Join(t.TempDir(), "work dir 中文")
 		if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -105,76 +105,92 @@ func TestWindowsNativePwshAndCmdPipelines(t *testing.T) {
 		return bash, dir
 	}
 
-	t.Run("pwsh", func(t *testing.T) {
-		pwshBin, err := exec.LookPath("pwsh")
-		if err != nil {
-			t.Skip("pwsh not installed")
-		}
-		bash, dir := newTestBashForShell(t, ShellInfo{Kind: "pwsh", Binary: pwshBin, POSIX: false})
+	for _, psKind := range []string{"pwsh", "powershell"} {
+		t.Run(psKind, func(t *testing.T) {
+			psBin, err := exec.LookPath(psKind)
+			if err != nil {
+				t.Skip(psKind + " not installed")
+			}
+			bash, dir := newTestBashForShell(t, ShellInfo{Kind: psKind, Binary: psBin, POSIX: false})
 
-		// 1. Direct built-in with Windows backslash path & QuoteCommandLine round-trip
-		info, out := runAdapterCommand(t, bash, t.Context(), `gogo -f C:\foo\bar.txt`, dir)
-		if info.ExitStatus() != 0 || shellOutput(out) != `gogo:-f C:\foo\bar.txt` {
-			t.Fatalf("windows path: exit=%d out=%q", info.ExitStatus(), out)
-		}
-		wantQuoted := []string{`C:\foo bar\config.yaml`, "two words", "a'b"}
-		info, out = runAdapterCommand(t, bash, t.Context(), bash.QuoteCommandLine("gogo", append([]string{"-args"}, wantQuoted...)), dir)
-		var gotQuoted []string
-		if err := json.Unmarshal([]byte(shellOutput(out)), &gotQuoted); err != nil || info.ExitStatus() != 0 || fmt.Sprint(gotQuoted) != fmt.Sprint(wantQuoted) {
-			t.Fatalf("pwsh QuoteCommandLine: exit=%d got=%q want=%q err=%v", info.ExitStatus(), gotQuoted, wantQuoted, err)
-		}
+			// 1. Direct built-in with Windows backslash path & QuoteCommandLine round-trip
+			info, out := runAdapterCommand(t, bash, t.Context(), `gogo -f C:\foo\bar.txt`, dir)
+			if info.ExitStatus() != 0 || shellOutput(out) != `gogo:-f C:\foo\bar.txt` {
+				t.Fatalf("windows path: exit=%d out=%q", info.ExitStatus(), out)
+			}
+			wantQuoted := []string{`C:\foo bar\config.yaml`, "two words", "a'b"}
+			info, out = runAdapterCommand(t, bash, t.Context(), bash.QuoteCommandLine("gogo", append([]string{"-args"}, wantQuoted...)), dir)
+			var gotQuoted []string
+			if err := json.Unmarshal([]byte(shellOutput(out)), &gotQuoted); err != nil || info.ExitStatus() != 0 || fmt.Sprint(gotQuoted) != fmt.Sprint(wantQuoted) {
+				t.Fatalf("%s QuoteCommandLine: exit=%d got=%q want=%q err=%v", psKind, info.ExitStatus(), gotQuoted, wantQuoted, err)
+			}
 
-		// 2. Native PowerShell JSON object pipeline -> in-process command
-		info, out = runAdapterCommand(t, bash, t.Context(), `gogo -json | ConvertFrom-Json | Where-Object { $_.port -eq 443 } | ForEach-Object { $_.ip } | upper`, dir)
-		if info.ExitStatus() != 0 || shellOutput(out) != "10.0.0.2" {
-			t.Fatalf("pwsh json pipeline: exit=%d out=%q", info.ExitStatus(), out)
-		}
+			// 2. Native PowerShell JSON object pipeline -> in-process command
+			info, out = runAdapterCommand(t, bash, t.Context(), `gogo -json | ConvertFrom-Json | Where-Object { $_.port -eq 443 } | ForEach-Object { $_.ip } | upper`, dir)
+			if info.ExitStatus() != 0 || shellOutput(out) != "10.0.0.2" {
+				t.Fatalf("%s json pipeline: exit=%d out=%q", psKind, info.ExitStatus(), out)
+			}
 
-		// 3. cd + env propagation
-		info, out = runAdapterCommand(t, bash, t.Context(), `$env:MY_VAR = 'hello world'; Set-Location sub; showenv`, dir)
-		if info.ExitStatus() != 0 || shellOutput(out) != "dir=sub|var=hello world" {
-			t.Fatalf("pwsh env/cd: exit=%d out=%q", info.ExitStatus(), out)
-		}
+			// 3. cd + env propagation
+			info, out = runAdapterCommand(t, bash, t.Context(), `$env:MY_VAR = 'hello world'; Set-Location sub; showenv`, dir)
+			if info.ExitStatus() != 0 || shellOutput(out) != "dir=sub|var=hello world" {
+				t.Fatalf("%s env/cd: exit=%d out=%q", psKind, info.ExitStatus(), out)
+			}
 
-		// 4. Exit code propagation & conditional recovery
-		info, _ = runAdapterCommand(t, bash, t.Context(), `fail7`, dir)
-		if info.ExitStatus() != 7 {
-			t.Fatalf("pwsh fail7 exit=%d, want 7", info.ExitStatus())
-		}
-		info, out = runAdapterCommand(t, bash, t.Context(), `fail7 2>$null || gogo recovered`, dir)
-		if info.ExitStatus() != 0 || shellOutput(out) != "gogo:recovered" {
-			t.Fatalf("pwsh recovery: exit=%d out=%q", info.ExitStatus(), out)
-		}
+			// 4. Exit code propagation & conditional recovery
+			info, _ = runAdapterCommand(t, bash, t.Context(), `fail7`, dir)
+			if info.ExitStatus() != 7 {
+				t.Fatalf("%s fail7 exit=%d, want 7", psKind, info.ExitStatus())
+			}
+			recoveryCmd := `fail7 2>$null; if ($LASTEXITCODE -ne 0) { gogo recovered }`
+			if psKind == "pwsh" {
+				recoveryCmd = `fail7 2>$null || gogo recovered`
+			}
+			info, out = runAdapterCommand(t, bash, t.Context(), recoveryCmd, dir)
+			if info.ExitStatus() != 0 || shellOutput(out) != "gogo:recovered" {
+				t.Fatalf("%s recovery: exit=%d out=%q", psKind, info.ExitStatus(), out)
+			}
 
-		// 5. Broken pipe cancels host goroutine
-		info, out = runAdapterCommand(t, bash, t.Context(), `gogo -stream | Select-Object -First 3`, dir)
-		if info.ExitStatus() != 0 || shellOutput(out) != "item-1\nitem-2\nitem-3" {
-			t.Fatalf("pwsh broken pipe: exit=%d out=%q", info.ExitStatus(), out)
-		}
-		deadline := time.Now().Add(2 * time.Second)
-		for !streamCanceled.Load() && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		if !streamCanceled.Load() || streamLines.Load() >= 100 {
-			t.Fatalf("pwsh broken pipe did not cancel host command: canceled=%v lines=%d", streamCanceled.Load(), streamLines.Load())
-		}
+			// 5. Broken pipe cancels host goroutine (Windows PowerShell 5.1 terminates
+			// upstream native processes with -1 on Select-Object -First N; pwsh 7 exits 0)
+			info, out = runAdapterCommand(t, bash, t.Context(), `gogo -stream | Select-Object -First 3`, dir)
+			if (psKind == "pwsh" && info.ExitStatus() != 0) || shellOutput(out) != "item-1\nitem-2\nitem-3" {
+				t.Fatalf("%s broken pipe: exit=%d out=%q", psKind, info.ExitStatus(), out)
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for !streamCanceled.Load() && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !streamCanceled.Load() || streamLines.Load() >= 100 {
+				t.Fatalf("%s broken pipe did not cancel host command: canceled=%v lines=%d", psKind, streamCanceled.Load(), streamLines.Load())
+			}
 
-		// 6. Lossless binary pipeline
-		info, out = runAdapterCommand(t, bash, t.Context(), `gogo -bin | binlen`, dir)
-		if info.ExitStatus() != 0 || shellOutput(out) != "len=5 hex=0001ff410a" {
-			t.Fatalf("pwsh binary pipe: exit=%d out=%q", info.ExitStatus(), out)
-		}
+			// 6. Lossless binary pipeline (PowerShell 7+ supports raw byte pipes natively)
+			if psKind == "pwsh" {
+				info, out = runAdapterCommand(t, bash, t.Context(), `gogo -bin | binlen`, dir)
+				if info.ExitStatus() != 0 || shellOutput(out) != "len=5 hex=0001ff410a" {
+					t.Fatalf("pwsh binary pipe: exit=%d out=%q", info.ExitStatus(), out)
+				}
+			}
 
-		// 7. Native pwsh state isolation and explicit exit code
-		info, _ = runAdapterCommand(t, bash, t.Context(), `$env:LEAK_PS = 'bad'; Set-Location sub; exit 7`, dir)
-		if info.ExitStatus() != 7 {
-			t.Fatalf("pwsh explicit exit 7: got %d", info.ExitStatus())
-		}
-		info, out = runAdapterCommand(t, bash, t.Context(), `if ($env:LEAK_PS) { exit 99 }; Split-Path -Leaf (Get-Location).Path`, dir)
-		if info.ExitStatus() != 0 || shellOutput(out) != filepath.Base(dir) {
-			t.Fatalf("pwsh state isolation: exit=%d out=%q", info.ExitStatus(), out)
-		}
-	})
+			// 7. Native PowerShell state isolation and explicit exit code
+			info, _ = runAdapterCommand(t, bash, t.Context(), `$env:LEAK_PS = 'bad'; Set-Location sub; exit 7`, dir)
+			if info.ExitStatus() != 7 {
+				t.Fatalf("%s explicit exit 7: got %d", psKind, info.ExitStatus())
+			}
+			info, out = runAdapterCommand(t, bash, t.Context(), `if ($env:LEAK_PS) { exit 99 }; Split-Path -Leaf (Get-Location).Path`, dir)
+			if info.ExitStatus() != 0 || shellOutput(out) != filepath.Base(dir) {
+				t.Fatalf("%s state isolation: exit=%d out=%q", psKind, info.ExitStatus(), out)
+			}
+
+			// 8. Oversized script (> maxInlineScriptBytes) exercises temp .ps1 path
+			pad := strings.Repeat("# padding-comment-line-to-exceed-windows-inline-script-threshold\n", (maxInlineScriptBytes()/65)+4)
+			info, out = runAdapterCommand(t, bash, t.Context(), pad+"gogo oversized-ps | upper\n", dir)
+			if info.ExitStatus() != 0 || shellOutput(out) != "GOGO:OVERSIZED-PS" {
+				t.Fatalf("%s oversized script: exit=%d out=%q", psKind, info.ExitStatus(), out)
+			}
+		})
+	}
 
 	t.Run("cmd", func(t *testing.T) {
 		cmdBin, err := exec.LookPath("cmd")
@@ -237,6 +253,13 @@ func TestWindowsNativePwshAndCmdPipelines(t *testing.T) {
 		var gotQuoted []string
 		if err := json.Unmarshal([]byte(shellOutput(out)), &gotQuoted); err != nil || info.ExitStatus() != 0 || fmt.Sprint(gotQuoted) != fmt.Sprint(wantQuoted) {
 			t.Fatalf("cmd QuoteCommandLine: exit=%d got=%q want=%q err=%v", info.ExitStatus(), gotQuoted, wantQuoted, err)
+		}
+
+		// 8. Oversized script (> maxInlineScriptBytes) exercises temp .cmd path
+		pad := strings.Repeat("rem padding-comment-line-to-exceed-windows-inline-script-threshold\r\n", (maxInlineScriptBytes()/68)+4)
+		info, out = runAdapterCommand(t, bash, t.Context(), pad+"gogo oversized-cmd | upper\r\n", dir)
+		if info.ExitStatus() != 0 || shellOutput(out) != "GOGO:OVERSIZED-CMD" {
+			t.Fatalf("cmd oversized script: exit=%d out=%q", info.ExitStatus(), out)
 		}
 	})
 }

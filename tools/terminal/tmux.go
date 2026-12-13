@@ -258,17 +258,24 @@ func (t *tmuxCommand) cmdSendKeys(args []string) (string, error) {
 	if len(rest) == 0 {
 		return "", fmt.Errorf("tmux send-keys: keys required")
 	}
+	info, ok := t.manager.Get(id)
+	isTTY := ok && info.Shape == proc.ShapeTTY
 	enter := byte('\n')
-	if info, ok := t.manager.Get(id); ok && info.Shape == proc.ShapeTTY {
+	if isTTY {
 		enter = '\r'
 	}
 
 	var buf strings.Builder
+	var interrupt bool
 	for _, key := range rest {
 		switch key {
 		case "Enter", "C-m":
 			buf.WriteByte(enter)
 		case "C-c":
+			if !isTTY {
+				interrupt = true
+				continue
+			}
 			buf.WriteByte(0x03)
 		case "C-d":
 			buf.WriteByte(0x04)
@@ -288,8 +295,16 @@ func (t *tmuxCommand) cmdSendKeys(args []string) (string, error) {
 	}
 
 	data := buf.String()
-	if err := t.manager.Write(id, []byte(data)); err != nil {
-		return "", err
+	if len(data) > 0 {
+		if err := t.manager.Write(id, []byte(data)); err != nil {
+			return "", err
+		}
+	}
+	if interrupt {
+		if err := t.manager.Stop(id, proc.StopOptions{From: proc.SigInterrupt}); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("sent C-c to %s", id), nil
 	}
 	return fmt.Sprintf("sent %d bytes to %s", len(data), id), nil
 }

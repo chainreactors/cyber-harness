@@ -69,13 +69,7 @@ type BashTool struct {
 	registry       coretool.CommandExecutor
 	bridgeMu       sync.Mutex
 	bridge         *CommandBridge
-	hostCtx        context.Context
-	hostCancel     context.CancelFunc
-	shellMu        sync.Mutex
-	shellClosed    bool
-	idleShells     []*persistentShell
-	warming        *shellWarmup
-	shellWG        sync.WaitGroup
+	shellMu        sync.RWMutex
 	hiddenCommands map[string]struct{}
 	maxTimeout     time.Duration
 	closeOnce      sync.Once
@@ -86,15 +80,12 @@ func NewBashTool(workDir string, timeout int, registry *hooks.Registry) *BashToo
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-	hostCtx, hostCancel := context.WithCancel(context.Background())
 	tool := &BashTool{
-		workDir:    workDir,
-		timeout:    timeout,
-		shell:      DetectShell(),
-		hooks:      registry,
-		tasks:      procbus.NewManager(),
-		hostCtx:    hostCtx,
-		hostCancel: hostCancel,
+		workDir: workDir,
+		timeout: timeout,
+		shell:   DetectShell(),
+		hooks:   registry,
+		tasks:   procbus.NewManager(),
 	}
 	tool.tasks.SetEnvProvider(tool.bridgeHostEnv)
 	return tool
@@ -102,18 +93,14 @@ func NewBashTool(workDir string, timeout int, registry *hooks.Registry) *BashToo
 
 func (t *BashTool) Manager() *procbus.Manager { return t.tasks }
 func (t *BashTool) Shell() ShellInfo {
-	t.shellMu.Lock()
-	defer t.shellMu.Unlock()
+	t.shellMu.RLock()
+	defer t.shellMu.RUnlock()
 	return t.shell
 }
 func (t *BashTool) WithShell(s ShellInfo) *BashTool {
 	t.shellMu.Lock()
-	changed := t.shell != s
 	t.shell = s
 	t.shellMu.Unlock()
-	if changed {
-		t.retireIdleShells()
-	}
 	return t
 }
 func (t *BashTool) SetEgressProxy(proxy string)    { t.egressProxy = proxy }
@@ -187,21 +174,8 @@ func (t *BashTool) Close() {
 		t.processMu.Lock()
 		t.processClosed = true
 		t.processMu.Unlock()
-		t.shellMu.Lock()
-		t.shellClosed = true
-		idle := t.idleShells
-		t.idleShells = nil
-		t.warming = nil
-		t.shellMu.Unlock()
-		for _, w := range idle {
-			w.retire()
-		}
-		if t.hostCancel != nil {
-			t.hostCancel()
-		}
 		t.tasks.Shutdown()
 		t.processWG.Wait()
-		t.shellWG.Wait()
 		t.bridgeMu.Lock()
 		b := t.bridge
 		t.bridge = nil
@@ -450,10 +424,9 @@ func (t *BashTool) QuoteCommandLine(name string, args []string) string {
 	return quoteShellCommandLine(t.Shell(), name, args)
 }
 
-// start creates one managed session for a command:
+// start creates one tmux-managed session for a command:
 //  1. Interactive single external command (`tmux new-session bash`) -> real PTY with bridge env.
-//  2. Everything else -> real native OS shell (persistent tmux-managed worker when available)
-//     with persistent bridge links on PATH.
+//  2. Everything else -> real native OS shell with bridge links on PATH.
 func (t *BashTool) start(ctx context.Context, command string, options Options) (*coretool.Execution, error) {
 	if strings.TrimSpace(command) == "" {
 		return nil, fmt.Errorf("empty command")
@@ -505,12 +478,7 @@ func (t *BashTool) start(ctx context.Context, command string, options Options) (
 	sessionSpec.OutputFileAfterBytes = truncate.DefaultMaxBytes
 	sessionSpec.OutputFileAfterLines = truncate.DefaultMaxLines
 
-	var attachment proc.Attachment
-	if !options.interactive && !options.keepStdin && options.Stdin == nil && supportsPersistentShell(t.Shell()) {
-		attachment = t.persistentShellAttachment(command, execution, options, drainBridge)
-	} else {
-		attachment = t.nativeShellAttachment(command, execution, options, drainBridge)
-	}
+	attachment := t.nativeShellAttachment(command, execution, options, drainBridge)
 	info, err := t.tasks.Start(ctx, sessionSpec, attachment)
 	if err != nil {
 		drainBridge()
@@ -613,7 +581,6 @@ func (t *BashTool) background(execution *coretool.Execution, targetInbox inbox.I
 		return t.collectResult(execution)
 	}
 	t.startMonitor(info, execution.Dir, targetInbox)
-	t.ensureWarmStandby(execution.Env)
 	return coretool.TextResult(fmt.Sprintf(
 		"Command moved to background %s. It is still managed by tmux.\nsession id=%s name=%s\nUse `tmux capture-pane -t %s` to inspect output or `tmux kill-session -t %s` to stop. Completion is delivered to the calling Inbox when present.",
 		reason, info.ID, info.Name, info.ID, info.ID) + t.outputFileHint(info.ID, execution.Dir))
