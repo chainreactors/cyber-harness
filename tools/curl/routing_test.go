@@ -75,14 +75,14 @@ func TestConnectionMappingsPreserveTLSIdentityAndVerification(t *testing.T) {
 				t.Fatal(err)
 			}
 			var out strings.Builder
-			err = New().do(t.Context(), req, coretool.Egress{CAPath: ca}, "", &out, io.Discard)
+			err = New().do(t.Context(), req, coretool.Egress{CAPath: ca}, "", nil, &out, io.Discard)
 			if err != nil || out.String() != tc.host+"|example.com" {
 				t.Fatalf("body=%q error=%v", out.String(), err)
 			}
 		})
 	}
 	req, _ := Parse([]string{"--connect-to", "::" + u.Host, "https://wrong.invalid"})
-	err := New().do(t.Context(), req, coretool.Egress{CAPath: ca}, "", io.Discard, io.Discard)
+	err := New().do(t.Context(), req, coretool.Egress{CAPath: ca}, "", nil, io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "certificate") {
 		t.Fatalf("wrong TLS name accepted: %v", err)
 	}

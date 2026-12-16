@@ -2,17 +2,21 @@ package curl
 
 import (
 	"bufio"
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
+
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 // seedCookies loads cookies into the jar before the request. Following curl, a
 // value containing '=' is an inline cookie string; anything else is a file
-// (Netscape format, or plain name=value lines).
-func seedCookies(jar http.CookieJar, target *url.URL, spec, workDir string) error {
+// (Netscape format, or plain name=value lines), stdin ("-" / "/dev/stdin"), or
+// a process-substitution FD path.
+func seedCookies(ctx context.Context, jar http.CookieJar, target *url.URL, spec, workDir string, stdin io.Reader) error {
 	if jar == nil {
 		return nil
 	}
@@ -20,8 +24,11 @@ func seedCookies(jar http.CookieJar, target *url.URL, spec, workDir string) erro
 		jar.SetCookies(target, parseCookieString(spec))
 		return nil
 	}
-	file, err := os.Open(resolvePath(workDir, spec))
+	file, err := toolargs.OpenInput(ctx, toolargs.ResolvePath(spec, workDir), stdin)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("curl: (25) cannot open cookie file %q: %w", spec, err)
 	}
 	defer file.Close()
@@ -41,10 +48,16 @@ func seedCookies(jar http.CookieJar, target *url.URL, spec, workDir string) erro
 		}
 		inline = append(inline, parseCookieString(line)...)
 	}
+	if err := scanner.Err(); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
 	if len(inline) > 0 {
 		jar.SetCookies(target, inline)
 	}
-	return scanner.Err()
+	return nil
 }
 
 func parseCookieString(spec string) []*http.Cookie {
@@ -79,11 +92,11 @@ func cookieURL(domain, path string, fallback *url.URL) *url.URL {
 // writeCookieJar persists the jar's cookies for the final URL in Netscape
 // format, the shape curl's -c produces and -b consumes. http.CookieJar exposes
 // only name/value, so domain/path are taken from the request URL.
-func writeCookieJar(jar http.CookieJar, u *url.URL, path string) error {
+func writeCookieJar(ctx context.Context, jar http.CookieJar, u *url.URL, path string, stdout, stderr io.Writer) error {
 	if jar == nil || u == nil {
 		return nil
 	}
-	file, err := os.Create(path)
+	file, err := toolargs.OpenOutput(ctx, path, false, stdout, stderr)
 	if err != nil {
 		return err
 	}

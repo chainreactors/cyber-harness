@@ -3,6 +3,7 @@ package gogo
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	gogopkg "github.com/chainreactors/gogo/v2/pkg"
 	sdkgogo "github.com/chainreactors/sdk/gogo"
 )
@@ -129,5 +131,127 @@ func TestRunResolvesFileArgumentsAgainstExecutionDir(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(shared, "results.jsonl")); !os.IsNotExist(err) {
 		t.Fatalf("output file written to the shared command directory: %v", err)
+	}
+}
+
+func TestRunReadsStreamTargetListsAndEmptyStdin(t *testing.T) {
+	cmd := New(nil)
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "-", "-p", "80"},
+		Stdin:  strings.NewReader("# comment only\n\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("empty stdin list returned error: %v", err)
+	}
+
+	dir := t.TempDir()
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "/dev/stdin", "-p", "1", "-f", "stdin.jsonl", "-O", "jl", "-C"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("127.0.0.1\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("Run(-l /dev/stdin) error = %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "stdin.jsonl")); err != nil {
+		t.Fatalf("output file missing after -l /dev/stdin run: %v", err)
+	}
+
+	// -L reads from execution.Stdin (not host os.Stdin); empty -L exits cleanly.
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-L", "-p", "1"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("# empty\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("gogo -L on empty stdin returned error: %v", err)
+	}
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-L", "-p", "1", "-f", "dashL.jsonl", "-O", "jl", "-C"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("127.0.0.1\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("gogo -L run failed: %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "dashL.jsonl")); err != nil {
+		t.Fatalf("output file missing after -L run: %v", err)
+	}
+
+	// --help must not block trying to read stdin when -l - is also present.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "-", "--help"},
+		Stdin:  pr,
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("gogo -l - --help failed: %v", err)
+	}
+}
+
+func TestGogoClusteredStdinFlagsWorkflowAndFDAllowlist(t *testing.T) {
+	// 1. Clustered -eL, -W, and -F stdin must expand cleanly without reading host os.Stdin.
+	got := expandGogoStdinFlags([]string{"-eL", "-evW", "-p", "-L", "-f/dev/stdout"})
+	want := []string{"-e", "-l", "-", "-e", "-v", "-w", "-", "-p", "-L", "-f", "/dev/stdout"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expandGogoStdinFlags = %#v, want %#v", got, want)
+	}
+
+	cmd := New(nil)
+	dir := t.TempDir()
+	var out bytes.Buffer
+	// Empty -eL and empty -W must exit cleanly via execution.Stdin without touching os.Stdin.
+	for _, args := range [][]string{
+		{"-eL", "-p", "1"},
+		{"-W"},
+		{"-F", "stdin"},
+	} {
+		out.Reset()
+		if _, err := cmd.Run(t.Context(), &coretool.Execution{
+			Args:   args,
+			Dir:    dir,
+			Stdin:  strings.NewReader(""),
+			Stdout: &out,
+			Stderr: &out,
+		}); err != nil {
+			t.Fatalf("gogo %v on empty execution.Stdin failed: %v", args, err)
+		}
+	}
+
+	// 2. Unforwarded /dev/fd/N and direct /dev/stdout on output/aux flags must be rejected.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, badArgs := range [][]string{
+		{"-i", "127.0.0.1", "-p", "1", "--ef", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		{"-i", "127.0.0.1", "-p", "1", "--ff", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		{"-i", "127.0.0.1", "-p", "1", "-f", "/dev/stdout"},
+		{"-i", "127.0.0.1", "-p", "1", "-f/dev/stdout"},
+		{"-i", "127.0.0.1", "-p", "1", "-f", fmt.Sprintf("/dev/fd/%d", w.Fd())},
+		{"-i", "127.0.0.1", "-p", "1", "--payload", fmt.Sprintf("k=/dev/fd/%d", r.Fd())},
+	} {
+		out.Reset()
+		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: dir, Stdout: &out, Stderr: &out}); err == nil {
+			t.Fatalf("gogo %v succeeded under WithAllowedFDs guard", badArgs)
+		}
 	}
 }

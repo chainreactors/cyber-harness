@@ -4,15 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/chainreactors/neutron/operators"
 	neutronhttp "github.com/chainreactors/neutron/protocols/http"
 	"github.com/chainreactors/neutron/templates"
 	sdkneutron "github.com/chainreactors/sdk/neutron"
 	"github.com/chainreactors/sdk/pkg/association"
 	sdktypes "github.com/chainreactors/sdk/pkg/types"
+	"io"
 	"net"
 	nethttp "net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,22 +25,78 @@ import (
 )
 
 func TestNormalizeNucleiStyleArgs(t *testing.T) {
-	got := normalizeNucleiStyleArgs([]string{
+	got := toolargs.NormalizeFlags([]string{
 		"-u", "http://127.0.0.1",
 		"-tags", "cve,rce",
 		"-severity=high,critical",
 		"-rl", "20",
 		"-eid", "skip-me",
-	})
+		"-list", "targets.txt",
+	}, neutronKnownFlags, neutronFlagAliases)
 	want := []string{
 		"-u", "http://127.0.0.1",
 		"--tags", "cve,rce",
 		"--severity=high,critical",
 		"--rate-limit", "20",
 		"--exclude-id", "skip-me",
+		"--list", "targets.txt",
 	}
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
-		t.Fatalf("normalizeNucleiStyleArgs() = %#v, want %#v", got, want)
+		t.Fatalf("NormalizeFlags() = %#v, want %#v", got, want)
+	}
+}
+
+func TestNeutronNucleiStyleFileFlagsAndEmptyStdinList(t *testing.T) {
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "targets.txt"), []byte(srv.URL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := New(newTestNeutronEngine(t, testTemplate("low-info", "low", "info", "")), nil)
+	cmd.SetWorkDir(t.TempDir())
+
+	// Single-dash nuclei-style -list and -output must resolve against execution.Dir.
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-list", "targets.txt", "-output", "out.txt", "-id", "low-info"},
+		Dir:    dir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("neutron -list targets.txt -output out.txt failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out.txt")); err != nil {
+		t.Fatalf("neutron -output out.txt not written in execution.Dir: %v", err)
+	}
+
+	// Empty stdin stream list (-l -) returns cleanly without error.
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "-", "-id", "low-info"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("# comment only\n\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("neutron -l - on empty stdin returned error: %v", err)
+	}
+
+	// Writing -o /dev/stderr routes to execution.Stderr instead of host stderr.
+	var stderr bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-i", srv.URL, "-o", "/dev/stderr", "-id", "low-info"},
+		Dir:    dir,
+		Stdout: io.Discard,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("neutron -o /dev/stderr failed: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "completed targets=1") {
+		t.Fatalf("neutron -o /dev/stderr stderr = %q", stderr.String())
 	}
 }
 
@@ -161,7 +221,7 @@ http:
 	}
 
 	proxyURL := "http://" + listener.Addr().String()
-	loaded, err := loadNeutronTemplatePaths([]string{path}, proxyURL)
+	loaded, err := loadNeutronTemplatePaths(t.Context(), []string{path}, nil, proxyURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,5 +315,47 @@ func TestNeutronResultFromExecutionCarriesExchange(t *testing.T) {
 	}
 	if decoded["request"] != op.Request || decoded["response"] != op.Response {
 		t.Fatalf("exchange missing from JSON output: %#v", decoded)
+	}
+}
+
+func TestNeutronTemplateAndOutputFDAllowlistAndStdinTemplate(t *testing.T) {
+	tmplYAML := `id: stdin-poc
+info:
+  name: stdin-poc
+  severity: info
+http:
+  - method: GET
+    path:
+      - '{{BaseURL}}'
+`
+	// 1. -t - reads template from execution.Stdin.
+	loaded, err := loadNeutronTemplatePaths(t.Context(), []string{"-"}, strings.NewReader(tmplYAML), "")
+	if err != nil {
+		t.Fatalf("loadNeutronTemplatePaths(-): %v", err)
+	}
+	if len(loaded) != 1 || loaded[0].Id != "stdin-poc" {
+		t.Fatalf("loaded = %#v, want [stdin-poc]", loaded)
+	}
+
+	// 2. Unforwarded /dev/fd/N must be rejected on both -t and -o under WithAllowedFDs.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	engine := newTestNeutronEngine(t, testTemplate("dummy", "info", "test"))
+	cmd := New(engine, nil)
+	for _, args := range [][]string{
+		{"-i", "http://127.0.0.1:1", "-t", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		{"-i", "http://127.0.0.1:1", "-o", fmt.Sprintf("/dev/fd/%d", w.Fd())},
+		{"-i", "http://127.0.0.1:1", "-o", "/dev/stdin"},
+	} {
+		var out bytes.Buffer
+		if _, err := cmd.Run(guarded, &coretool.Execution{Args: args, Stdout: &out, Stderr: &out}); err == nil {
+			t.Fatalf("neutron %v succeeded under WithAllowedFDs guard", args)
+		}
 	}
 }

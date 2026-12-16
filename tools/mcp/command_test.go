@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 func TestDiscoveredCLIMapsSchemaFlagsWithoutChangingValues(t *testing.T) {
@@ -146,5 +148,38 @@ func TestDiscoveredCLIMapsSchemaFlagsWithoutChangingValues(t *testing.T) {
 		if json.Unmarshal([]byte(received.Load().(string)), &request) != nil || request.Name != name {
 			t.Fatalf("source tool name changed: %s", received.Load())
 		}
+	}
+
+	// --file - reads arguments from execution.Stdin, while unforwarded /dev/fd/N is rejected.
+	var out bytes.Buffer
+	if _, err := command.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"decompile", "--file", "-"},
+		Dir:    t.TempDir(),
+		Stdin:  strings.NewReader(`{"addr":"0xdeadbeef"}`),
+		Stdout: &out,
+	}); err != nil {
+		t.Fatalf("mcp --file - failed: %v", err)
+	}
+	if !strings.Contains(received.Load().(string), `"0xdeadbeef"`) {
+		t.Fatalf("mcp --file - did not forward stdin payload: %s", received.Load())
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	beforeFD := calls.Load()
+	_, err = command.Run(toolargs.WithAllowedFDs(t.Context(), nil), &coretool.Execution{
+		Args:   []string{"decompile", "--file", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		Dir:    t.TempDir(),
+		Stdout: &out,
+	})
+	if err == nil || !strings.Contains(err.Error(), "not forwarded") {
+		t.Fatalf("mcp --file /dev/fd/N err = %v, want unforwarded FD error", err)
+	}
+	if calls.Load() != beforeFD {
+		t.Fatal("unforwarded FD reached upstream MCP tool")
 	}
 }

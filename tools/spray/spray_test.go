@@ -3,6 +3,8 @@ package spray
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,9 +13,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	scanengine "github.com/chainreactors/cyber/tools/scan/engine"
 	"github.com/chainreactors/cyber/tools/toolargs"
 	sdkspray "github.com/chainreactors/sdk/spray"
 	spraypkg "github.com/chainreactors/spray/pkg"
@@ -149,7 +153,7 @@ func TestResolveRelativePathsOnlyRewritesSprayFileFlags(t *testing.T) {
 		"-c", "spray.yaml",
 		"--config=custom.yaml",
 		"--extract-config", "extract.yaml",
-	}, sprayFileFlags, dir)
+	}, sprayFileFlags, sprayValueFlags, dir)
 	want := []string{
 		"-l", filepath.Join(dir, "targets.txt"),
 		"-w", "admin{?ld#2}",
@@ -238,3 +242,110 @@ func TestRunReadsURLFileFromExecutionDir(t *testing.T) {
 		t.Fatalf("Run() did not scan the URL file from the execution directory:\n%s", output.String())
 	}
 }
+
+func TestRunStdinListReadsBeforeAcquiringGlobalLock(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	cmd := New(nil)
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		_, err := cmd.Run(t.Context(), &coretool.Execution{
+			Args:   []string{"-l", "-", "-j"},
+			Dir:    t.TempDir(),
+			Stdin:  pr,
+			Stdout: &out,
+			Stderr: &out,
+		})
+		done <- err
+	}()
+
+	// Wait briefly to ensure spray is blocked reading stdin, then prove the
+	// global spray lock is still free (no starvation or pipeline deadlock).
+	time.Sleep(50 * time.Millisecond)
+	acquireCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	release, err := scanengine.AcquireSpray(acquireCtx)
+	if err != nil {
+		t.Fatalf("spray -l - held global spray lock while waiting for stdin: %v", err)
+	}
+	release()
+
+	_, _ = io.WriteString(pw, server.URL+"\n")
+	_ = pw.Close()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("spray -l - failed: %v\n%s", err, out.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("spray -l - did not complete after stdin closed")
+	}
+	if !strings.Contains(out.String(), server.URL) {
+		t.Fatalf("spray -l - output missing target %s:\n%s", server.URL, out.String())
+	}
+}
+
+func TestRunEmptyStdinListReturnsCleanly(t *testing.T) {
+	dir := t.TempDir()
+	// Place a bogus .spray.yaml in dir to verify empty stdin does not fall back to it.
+	if err := os.WriteFile(filepath.Join(dir, ".spray.yaml"), []byte("invalid: [yaml"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := New(nil)
+	var out bytes.Buffer
+	_, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "-", "-j"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("# only comment\n\n"),
+		Stdout: &out,
+		Stderr: &out,
+	})
+	if err != nil {
+		t.Fatalf("empty stdin list returned error: %v (out=%q)", err, out.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected empty output for empty stdin list, got %q", out.String())
+	}
+}
+
+func TestSprayFDAllowlistAndHelpValueBoundary(t *testing.T) {
+	cmd := New(nil)
+	// -H -h has "-h" as a header value, NOT a help request.
+	if toolargs.HasHelpFlag([]string{"-u", "http://127.0.0.1", "-H", "-h"}, sprayValueFlags) {
+		t.Fatal("HasHelpFlag mistook header value -h for help")
+	}
+	if toolargs.HasHelpFlag([]string{"--", "-h"}, sprayValueFlags) {
+		t.Fatal("HasHelpFlag scanned past --")
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, badArgs := range [][]string{
+		{"-u", "http://127.0.0.1:1", "-d", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		{"-u", "http://127.0.0.1:1", "-f", "/dev/stdout"},
+		{"-u", "http://127.0.0.1:1", "-f", fmt.Sprintf("/dev/fd/%d", w.Fd())},
+		{"-u", "http://127.0.0.1:1", "--poc-config", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		{"-u", "http://127.0.0.1:1", "--finger-file", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+	} {
+		var out bytes.Buffer
+		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: t.TempDir(), Stdout: &out, Stderr: &out}); err == nil {
+			t.Fatalf("spray %v succeeded under WithAllowedFDs guard", badArgs)
+		}
+	}
+}
+

@@ -1,7 +1,6 @@
 package neutron
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,12 +117,11 @@ func (c *Command) QuickReference() string {
 
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("neutron", &err)
-	args := execution.Args
-	workDir := c.ExecutionDir(execution.Dir)
-	args = toolargs.ResolveRelativePaths(args, neutronFileFlags, workDir)
+	workDir := c.ExecutionDir(ctx, execution.Dir)
+	args := toolargs.NormalizeFlags(execution.Args, neutronKnownFlags, neutronFlagAliases, neutronValueFlags)
 	var flags neutronFlags
 	parser := toolargs.NewGoFlagsParser("neutron", &flags)
-	_, err = parser.ParseArgs(normalizeNucleiStyleArgs(args))
+	_, err = parser.ParseArgs(args)
 	if err != nil {
 		if flagsErr, ok := err.(*goflags.Error); ok && flagsErr.Type == goflags.ErrHelp {
 			fmt.Fprint(execution.Stdout, c.Usage()+"\n")
@@ -142,11 +140,28 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		defer cancel()
 	}
 
-	targets, err := readNeutronTargets(flags.Inputs, flags.Input, flags.ListFile, execution.Stdin)
+	flags.ListFile = toolargs.ResolvePath(flags.ListFile, workDir)
+	flags.OutputFile = toolargs.ResolvePath(flags.OutputFile, workDir)
+	for i, tp := range flags.Templates {
+		flags.Templates[i] = toolargs.ResolvePath(tp, workDir)
+	}
+	if flags.OutputFile != "" && flags.OutputFile != "-" && !toolargs.IsStdoutPath(flags.OutputFile) {
+		if toolargs.IsStdinPath(flags.OutputFile) {
+			return nil, fmt.Errorf("neutron output: cannot write to stdin %q", flags.OutputFile)
+		}
+		if fd, ok := toolargs.ParseFDPath(flags.OutputFile); ok && fd >= 3 && !toolargs.IsFDAllowed(ctx, fd) {
+			return nil, fmt.Errorf("neutron output: %w", toolargs.ValidateNonStreamPath(ctx, flags.OutputFile))
+		}
+	}
+
+	targets, err := readNeutronTargets(ctx, flags.Inputs, flags.Input, flags.ListFile, execution.Stdin)
 	if err != nil {
 		return nil, err
 	}
 	if len(targets) == 0 && !flags.TemplateList {
+		if toolargs.IsStreamListPath(flags.ListFile) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("neutron: no input targets")
 	}
 	if c.engine == nil {
@@ -164,7 +179,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	// compile time, so a zero-proxy loader would let an explicit template dial
 	// the target directly even though the command itself has a proxy configured.
 	proxyURL := coretool.ResolveExecutionEgress(execution, c.Proxy).ProxyURL
-	loadedTemplates, err := loadNeutronTemplatePaths(flags.Templates, proxyURL)
+	loadedTemplates, err := loadNeutronTemplatePaths(ctx, flags.Templates, execution.Stdin, proxyURL)
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +218,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	opts.RestrictToTemplates = true
 
 	if flags.TemplateList {
-		result, wErr := c.writeOrReturn(flags.OutputFile, renderTemplateList(selected, flags.JSON || flags.JSONL))
+		result, wErr := c.writeOrReturn(ctx, flags.OutputFile, renderTemplateList(selected, flags.JSON || flags.JSONL), execution.Stdout, execution.Stderr)
 		if result != "" {
 			fmt.Fprint(execution.Stdout, result)
 		}
@@ -258,99 +273,78 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		sb.WriteString(line)
 		fmt.Fprint(execution.Stdout, line)
 	}
-	_, wErr := c.writeOrReturn(flags.OutputFile, sb.String())
+	_, wErr := c.writeOrReturn(ctx, flags.OutputFile, sb.String(), execution.Stdout, execution.Stderr)
 	return results, wErr
 }
 
-func normalizeNucleiStyleArgs(args []string) []string {
-	known := map[string]struct{}{
-		"-target": {}, "-list": {}, "-templates": {}, "-id": {}, "-exclude-id": {},
-		"-finger": {}, "-tags": {}, "-tag": {}, "-exclude-tags": {}, "-severity": {},
-		"-exclude-severity": {}, "-max-per-finger": {}, "-concurrency": {}, "-rate-limit": {},
-		"-timeout": {}, "-output": {}, "-json": {}, "-jsonl": {}, "-silent": {},
-		"-stats": {}, "-no-stats": {}, "-match-only": {}, "-all": {}, "-template-list": {},
-		"-restrict-templates": {},
-		"-debug":              {},
-		"-rl":                 {},
-		"-etags":              {},
-		"-eid":                {},
-		"-es":                 {},
-		"-tl":                 {},
-	}
-	aliases := map[string]string{
-		"-rl":    "-rate-limit",
-		"-etags": "-exclude-tags",
-		"-eid":   "-exclude-id",
-		"-es":    "-exclude-severity",
-		"-tl":    "-template-list",
-	}
-	out := append([]string(nil), args...)
-	for i, arg := range out {
-		key, value, hasValue := strings.Cut(arg, "=")
-		if _, ok := known[key]; ok {
-			if alias, ok := aliases[key]; ok {
-				key = alias
-			}
-			out[i] = "-" + key
-			if hasValue {
-				out[i] += "=" + value
-			}
-		}
-	}
-	return out
+var neutronKnownFlags = map[string]struct{}{
+	"-target": {}, "-list": {}, "-templates": {}, "-id": {}, "-exclude-id": {},
+	"-finger": {}, "-tags": {}, "-tag": {}, "-exclude-tags": {}, "-severity": {},
+	"-exclude-severity": {}, "-max-per-finger": {}, "-concurrency": {}, "-rate-limit": {},
+	"-timeout": {}, "-output": {}, "-json": {}, "-jsonl": {}, "-silent": {},
+	"-stats": {}, "-no-stats": {}, "-match-only": {}, "-all": {}, "-template-list": {},
+	"-restrict-templates": {},
+	"-debug":              {},
+	"-rl":                 {},
+	"-etags":              {},
+	"-eid":                {},
+	"-es":                 {},
+	"-tl":                 {},
 }
 
-func (c *Command) writeOrReturn(path, content string) (string, error) {
-	if path == "" {
+var neutronFlagAliases = map[string]string{
+	"-rl":    "-rate-limit",
+	"-etags": "-exclude-tags",
+	"-eid":   "-exclude-id",
+	"-es":    "-exclude-severity",
+	"-tl":    "-template-list",
+}
+
+func (c *Command) writeOrReturn(ctx context.Context, path, content string, stdout, stderr io.Writer) (string, error) {
+	if path == "" || path == "-" || toolargs.IsStdoutPath(path) {
 		return content, nil
 	}
-	path = filepath.Clean(path)
-	if dir := filepath.Dir(path); dir != "." && dir != "" {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return "", fmt.Errorf("neutron output: create directory: %w", err)
+	if !toolargs.IsStreamListPath(path) {
+		path = filepath.Clean(path)
+		if dir := filepath.Dir(path); dir != "." && dir != "" {
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				return "", fmt.Errorf("neutron output: create directory: %w", err)
+			}
 		}
 	}
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+	w, err := toolargs.OpenOutput(ctx, path, false, stdout, stderr)
+	if err != nil {
 		return "", fmt.Errorf("neutron output: %w", err)
+	}
+	_, werr := io.WriteString(w, content)
+	cerr := w.Close()
+	if werr != nil {
+		return "", fmt.Errorf("neutron output: %w", werr)
+	}
+	if cerr != nil {
+		return "", fmt.Errorf("neutron output: %w", cerr)
 	}
 	return content, nil
 }
 
-func readNeutronTargets(inputs []string, input, listFile string, stdin io.Reader) ([]string, error) {
+func readNeutronTargets(ctx context.Context, inputs []string, input, listFile string, stdin io.Reader) ([]string, error) {
 	var out []string
 	out = appendNonEmpty(out, inputs...)
 	out = appendNonEmpty(out, input)
 	if listFile == "" {
 		return out, nil
 	}
-
-	var reader io.Reader
-	if listFile == "-" || listFile == "/dev/stdin" {
-		if stdin == nil {
-			return nil, fmt.Errorf("neutron: stdin is unavailable for '-' input")
+	lines, err := toolargs.ReadTargetLines(ctx, listFile, stdin)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, err
 		}
-		reader = stdin
-	} else {
-		f, err := os.Open(listFile)
-		if err != nil {
-			return nil, fmt.Errorf("neutron: open target list: %w", err)
-		}
-		defer f.Close()
-		reader = f
+		return nil, fmt.Errorf("neutron: %w", err)
 	}
-
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		out = append(out, line)
-	}
-	return out, scanner.Err()
+	return append(out, lines...), nil
 }
 
-func loadNeutronTemplatePaths(paths []string, proxyURL string) ([]*templates.Template, error) {
+func loadNeutronTemplatePaths(ctx context.Context, paths []string, stdin io.Reader, proxyURL string) ([]*templates.Template, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
@@ -365,7 +359,19 @@ func loadNeutronTemplatePaths(paths []string, proxyURL string) ([]*templates.Tem
 		if path == "" {
 			continue
 		}
-		if err := engine.AddPocsFile(path); err != nil {
+		loadPath := path
+		if toolargs.IsStreamListPath(path) {
+			tmpPath, _, matErr := toolargs.MaterializeInputFile(ctx, path, stdin)
+			if matErr != nil {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, fmt.Errorf("neutron: load templates %s: %w", path, matErr)
+			}
+			defer os.Remove(tmpPath)
+			loadPath = tmpPath
+		}
+		if err := engine.AddPocsFile(loadPath); err != nil {
 			return nil, fmt.Errorf("neutron: load templates %s: %w", path, err)
 		}
 	}
@@ -478,11 +484,7 @@ func cleanTemplateTags(tmpl *templates.Template) []string {
 	return tags
 }
 
-var neutronFileFlags = map[string]bool{
-	"-l": true, "--list": true,
-	"-o": true, "--output": true,
-	"-t": true, "--templates": true,
-}
+var neutronValueFlags = toolargs.GoFlagsValueFlags(&neutronFlags{})
 
 func appendNonEmpty(parts []string, values ...string) []string {
 	for _, v := range values {

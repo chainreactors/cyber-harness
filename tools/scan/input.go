@@ -1,13 +1,13 @@
 package scan
 
 import (
-	"bufio"
-	"fmt"
+	"context"
+	"io"
 	"net"
 	"net/url"
-	"os"
 	"strings"
 
+	"github.com/chainreactors/cyber/tools/toolargs"
 	sdkzombie "github.com/chainreactors/sdk/zombie"
 	"github.com/chainreactors/utils"
 	"github.com/chainreactors/utils/parsers"
@@ -106,7 +106,7 @@ func seedTargetsFromHostPort(host, port string) []target {
 	return targets
 }
 
-func readInputs(inputs []string, listFile string) ([]string, error) {
+func readInputs(ctx context.Context, inputs []string, listFile string, stdin io.Reader) ([]string, error) {
 	var out []string
 	for _, input := range inputs {
 		input = strings.TrimSpace(input)
@@ -118,21 +118,11 @@ func readInputs(inputs []string, listFile string) ([]string, error) {
 		return out, nil
 	}
 
-	f, err := os.Open(listFile)
+	lines, err := toolargs.ReadTargetLines(ctx, listFile, stdin)
 	if err != nil {
-		return nil, fmt.Errorf("open input list: %w", err)
+		return nil, err
 	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		out = append(out, line)
-	}
-	return out, scanner.Err()
+	return append(out, lines...), nil
 }
 
 func zombieTargetFromParsedURL(parsed *url.URL) (sdkzombie.Target, bool) {

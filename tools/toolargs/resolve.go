@@ -1,22 +1,41 @@
 package toolargs
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 )
 
 // ResolveRelativePaths resolves relative file paths in args against workDir.
 // fileFlags is the set of flags whose next argument (or =value) is a file path.
-func ResolveRelativePaths(args []string, fileFlags map[string]bool, workDir string) []string {
-	if workDir == "" {
+// When valueFlags is non-nil, values of non-file value flags are skipped so an
+// argument value resembling a file flag (e.g. -p -I) is never misinterpreted.
+func ResolveRelativePaths(args []string, fileFlags, valueFlags map[string]bool, workDir string) []string {
+	return resolveRelativeFlags(args, fileFlags, valueFlags, workDir, ResolvePath)
+}
+
+// ResolveRelativeExistingPaths resolves relative file paths in args against
+// workDir only when the resolved file actually exists as a non-directory file.
+// Use this for dual-purpose flags (such as katana's -list/-u/-r/-H or gogo's -w/-F)
+// that accept either a literal value (URL, preset, header) or a file path.
+func ResolveRelativeExistingPaths(args []string, fileFlags, valueFlags map[string]bool, workDir string) []string {
+	return resolveRelativeFlags(args, fileFlags, valueFlags, workDir, resolveExistingFilePath)
+}
+
+func resolveRelativeFlags(args []string, fileFlags, valueFlags map[string]bool, workDir string, resolve func(value, workDir string) string) []string {
+	if workDir == "" || len(fileFlags) == 0 {
 		return args
 	}
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
 		if key, value, ok := strings.Cut(arg, "="); ok {
 			if fileFlags[key] {
-				out = append(out, key+"="+resolvePath(value, workDir))
+				out = append(out, key+"="+resolve(value, workDir))
 				continue
 			}
 			out = append(out, arg)
@@ -25,7 +44,12 @@ func ResolveRelativePaths(args []string, fileFlags map[string]bool, workDir stri
 		if fileFlags[arg] && i+1 < len(args) {
 			out = append(out, arg)
 			i++
-			out = append(out, resolvePath(args[i], workDir))
+			out = append(out, resolve(args[i], workDir))
+			continue
+		}
+		if valueFlags[arg] && i+1 < len(args) {
+			out = append(out, arg, args[i+1])
+			i++
 			continue
 		}
 		out = append(out, arg)
@@ -33,11 +57,23 @@ func ResolveRelativePaths(args []string, fileFlags map[string]bool, workDir stri
 	return out
 }
 
-// resolvePath resolves a single path relative to workDir.
-// Returns value unchanged if empty, absolute, stdin placeholder, or starts with "-".
-func resolvePath(value, workDir string) string {
-	if value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") || value == "/dev/stdin" {
+// ResolvePath resolves a single path relative to workDir.
+// Returns value unchanged if workDir is empty, value is empty, absolute,
+// a URL, a stream/stdin path, or starts with "-".
+func ResolvePath(value, workDir string) string {
+	if workDir == "" || value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") || IsStreamListPath(value) || strings.Contains(value, "://") {
 		return value
 	}
 	return filepath.Join(workDir, value)
+}
+
+func resolveExistingFilePath(value, workDir string) string {
+	if workDir == "" || value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") || IsStreamListPath(value) || strings.Contains(value, "://") {
+		return value
+	}
+	candidate := filepath.Join(workDir, value)
+	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		return candidate
+	}
+	return value
 }

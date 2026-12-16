@@ -6,12 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/chainreactors/cyber/core/operation"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 // Command exposes tools as subcommands of the configured server alias.
@@ -85,7 +85,11 @@ func (c *Catalog) run(ctx context.Context, execution *coretool.Execution, usage 
 	}
 	var arguments json.RawMessage
 	if len(args) > 1 && (args[1] == "--json" || args[1] == "--file") {
-		arguments, err = rawArguments(ctx, args[1:], execution.Dir)
+		dir := execution.Dir
+		if dir == "" {
+			dir = operation.WorkDirFromContext(ctx, "")
+		}
+		arguments, err = rawArguments(ctx, args[1:], dir, execution.Stdin)
 	} else {
 		arguments, err = namedArguments(d.InputSchema, args[1:])
 	}
@@ -136,7 +140,7 @@ func (c *Catalog) toolHelp(output io.Writer, d declaration) error {
 	return writeJSON(output, d.raw)
 }
 
-func rawArguments(ctx context.Context, args []string, directory string) (json.RawMessage, error) {
+func rawArguments(ctx context.Context, args []string, directory string, stdin io.Reader) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -150,22 +154,7 @@ func rawArguments(ctx context.Context, args []string, directory string) (json.Ra
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("--file requires a path")
 	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(directory, path)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	// The adapter owns this file, so cancellation can interrupt its read.
-	stop := context.AfterFunc(ctx, func() { _ = file.Close() })
-	defer stop()
-	data, err := io.ReadAll(file)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	return data, err
+	return toolargs.ReadInputBytes(ctx, toolargs.ResolvePath(path, directory), stdin)
 }
 
 func writeJSON(output io.Writer, raw json.RawMessage) error {

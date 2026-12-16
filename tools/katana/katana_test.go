@@ -7,6 +7,7 @@ import (
 	"fmt"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	browserutil "github.com/chainreactors/cyber/tools/headless"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/katana/pkg/navigation"
 	katanaoutput "github.com/projectdiscovery/katana/pkg/output"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -221,6 +223,62 @@ func TestResultCollectorGetResultCount(t *testing.T) {
 	}
 }
 
+func TestRunReadsStreamListAndExecutionDir(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprint(w, `<html><body><a href="/found">ok</a></body></html>`)
+	}))
+	defer srv.Close()
+
+	// 1. Relative -list resolved against execution.Dir, not shared cmd.WorkDir.
+	cmd := New()
+	cmd.SetWorkDir(t.TempDir())
+	execDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(execDir, "urls.txt"), []byte(srv.URL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-list", "urls.txt", "-d", "1", "-timeout", "10"},
+		Dir:    execDir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("katana -list urls.txt in execution.Dir failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), srv.URL) {
+		t.Fatalf("katana -list urls.txt output = %q", out.String())
+	}
+
+	// 2. -list <URL> with execution.Dir set must NOT rewrite the URL as a file path.
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-list", srv.URL, "-d", "1", "-timeout", "10"},
+		Dir:    execDir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("katana -list <URL> with execution.Dir failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), srv.URL) {
+		t.Fatalf("katana -list <URL> output = %q", out.String())
+	}
+
+	// 3. -list - reads targets from execution.Stdin.
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-list", "-", "-d", "1", "-timeout", "10"},
+		Stdin:  strings.NewReader(srv.URL + "\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("katana -list - failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), srv.URL) {
+		t.Fatalf("katana -list - output = %q", out.String())
+	}
+}
+
 func TestE2EHeadlessReusesDiscoveredBrowser(t *testing.T) {
 	binary, err := browserutil.Discover()
 	if err != nil {
@@ -362,4 +420,95 @@ func TestEmbeddedCrawlerOwnsOutputWithoutChangingProcessState(t *testing.T) {
 	if rejected.closed != 0 {
 		t.Fatal("failed constructor took caller writer ownership")
 	}
+}
+
+func TestKatanaBareStreamListHelpFDGuardAndConcurrentParse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprint(w, `<html><body><a href="/bare">ok</a></body></html>`)
+	}))
+	defer srv.Close()
+
+	cmd := New()
+
+	// 1. Bare `katana -list -` with NO other flags must NOT fall back to host os.Args.
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-list", "-"},
+		Stdin:  strings.NewReader(srv.URL + "\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("bare katana -list - failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), srv.URL) {
+		t.Fatalf("bare katana -list - missing URL: %q", out.String())
+	}
+
+	// Empty stdin with bare `katana -list -` exits cleanly.
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-list", "-"},
+		Stdin:  strings.NewReader("# empty\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("empty bare katana -list - failed: %v", err)
+	}
+
+	// 2. -h, --help, and `-list - --help` print Usage() to execution.Stdout without blocking on stdin.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+	for _, helpArgs := range [][]string{{"-h"}, {"--help"}, {"-list", "-", "--help"}} {
+		out.Reset()
+		if _, err := cmd.Run(t.Context(), &coretool.Execution{
+			Args:   helpArgs,
+			Stdin:  pr,
+			Stdout: &out,
+			Stderr: &out,
+		}); err != nil {
+			t.Fatalf("katana %v error = %v", helpArgs, err)
+		}
+		if !strings.Contains(out.String(), "Usage: katana -u <url>") {
+			t.Fatalf("katana %v did not write usage to execution.Stdout: %q", helpArgs, out.String())
+		}
+	}
+
+	// 3. Unforwarded /dev/fd/N must be rejected across -list, -H, -o, -fc under WithAllowedFDs.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, badArgs := range [][]string{
+		{"-list", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		{"-u", srv.URL, "-H", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		{"-u", srv.URL, "-o", fmt.Sprintf("/dev/fd/%d", w.Fd())},
+		{"-u", srv.URL, "-fc", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+	} {
+		out.Reset()
+		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Stdout: &out, Stderr: &out}); err == nil {
+			t.Fatalf("katana %v succeeded under WithAllowedFDs guard", badArgs)
+		}
+	}
+
+	// 4. Concurrent flag parsing must be race-free (no global goflags optionMap mutation).
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			opts, perr := readFlags([]string{"-u", "https://example.com", "-H", "X-Test: 1", "-d", "2", "-ct", "10s"})
+			if perr != nil || len(opts.URLs) != 1 || opts.MaxDepth != 2 {
+				t.Errorf("concurrent readFlags failed: opts=%+v err=%v", opts, perr)
+			}
+		}()
+	}
+	wg.Wait()
 }

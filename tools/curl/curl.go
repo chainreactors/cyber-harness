@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	aop "github.com/chainreactors/cyber/aop"
-	"github.com/chainreactors/cyber/core/operation"
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/tools/toolargs"
@@ -137,9 +136,6 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		return nil, err
 	}
 
-	workDir := execution.Dir
-	if workDir == "" {
-		workDir = operation.WorkDirFromContext(ctx, c.WorkDir)
-	}
-	return nil, c.do(ctx, req, coretool.ResolveExecutionEgress(execution, c.Proxy), workDir, execution.Stdout, execution.Stderr)
+	workDir := c.ExecutionDir(ctx, execution.Dir)
+	return nil, c.do(ctx, req, coretool.ResolveExecutionEgress(execution, c.Proxy), workDir, execution.Stdin, execution.Stdout, execution.Stderr)
 }

@@ -1,12 +1,10 @@
 package spray
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
 	"io"
-	"strings"
 
 	aop "github.com/chainreactors/cyber/aop"
 	toolpb "github.com/chainreactors/cyber/aop/tool"
@@ -68,31 +66,44 @@ func (c *Command) QuickReference() string {
 
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("spray", &err)
-	args := execution.Args
-	debug := toolargs.BoolFlagEnabled(args, "--debug")
+	args := toolargs.ExpandGoFlagsShortArgs(execution.Args, sprayBoolShortFlags, sprayValueFlags, nil)
+	debug := toolargs.BoolFlagEnabledWith(args, map[string]bool{"--debug": true}, sprayValueFlags)
 	if debug {
 		restoreDebug := telemetry.ActivateDebug(c.Logger)
 		defer restoreDebug()
 		c.Logger.Debugf("spray debug enabled")
 	}
-	for _, arg := range execution.Args {
-		if arg == "-h" || arg == "--help" {
-			fmt.Fprint(execution.Stdout, c.Usage())
-			return nil, nil
-		}
+	if toolargs.HasHelpFlag(args, sprayValueFlags) {
+		fmt.Fprint(execution.Stdout, c.Usage())
+		return nil, nil
+	}
+	args = toolargs.RewriteFlagValue(args, sprayFormatFlags, sprayValueFlags, "stdin", "-")
+	workDir := c.ExecutionDir(ctx, execution.Dir)
+	args = toolargs.ResolveRelativePaths(args, sprayFileFlags, sprayValueFlags, workDir)
+	args = toolargs.ResolveRelativeExistingPaths(args, sprayExistingFileFlags, sprayValueFlags, workDir)
+	args, stdinURLs, usedStdinList, err := toolargs.ExtractStreamListFlags(ctx, args, sprayStreamListFlags, sprayValueFlags, execution.Stdin)
+	if err != nil {
+		return nil, fmt.Errorf("spray: %w", err)
+	}
+	mat, matErr := toolargs.MaterializeStreamFlags(ctx, args, sprayStreamFlags, sprayValueFlags, execution.Stdin)
+	if matErr != nil {
+		return nil, fmt.Errorf("spray: %w", matErr)
+	}
+	defer mat.Cleanup()
+	args = mat.Args
+	if err := toolargs.ValidateFileFlags(ctx, args, sprayNonStreamFileFlags, sprayValueFlags); err != nil {
+		return nil, fmt.Errorf("spray: %w", err)
+	}
+	if ((usedStdinList && len(stdinURLs) == 0) || mat.AllTargetsEmpty()) && len(stdinURLs) == 0 && !hasExplicitSprayInput(args) {
+		return nil, nil
 	}
 	release, err := scanengine.AcquireSpray(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	args = toolargs.ResolveRelativePaths(args, sprayFileFlags, c.ExecutionDir(execution.Dir))
-	args, stdinURLs, err := consumeStdinListFlag(args, execution.Stdin)
-	if err != nil {
-		return nil, fmt.Errorf("spray: %w", err)
-	}
 	var buf bytes.Buffer
-	jsonOut := toolargs.BoolFlagEnabled(args, "-j") || toolargs.BoolFlagEnabled(args, "--json")
+	jsonOut := toolargs.BoolFlagEnabledWith(args, map[string]bool{"-j": true, "--json": true}, sprayValueFlags)
 	if c.engine != nil {
 		c.engine.InstallResourceProvider()
 	}
@@ -163,10 +174,10 @@ func (c *Command) injectProxyURL(args []string, proxy string) []string {
 	if proxy == "" {
 		return args
 	}
-	if toolargs.HasFlag(args, "--proxy") {
+	if toolargs.HasAnyFlag(args, map[string]bool{"--proxy": true}, sprayValueFlags) {
 		return args
 	}
-	return append(args, "--proxy", proxy)
+	return toolargs.InsertBeforeDoubleDash(args, "--proxy", proxy)
 }
 
 func withDefaultScannerFlags(args []string) []string {
@@ -176,75 +187,81 @@ func withDefaultScannerFlags(args []string) []string {
 }
 
 func withDefaultClient(args []string) []string {
-	for _, arg := range args {
-		if arg == "-C" || strings.HasPrefix(arg, "-C=") || arg == "--client" || strings.HasPrefix(arg, "--client=") {
-			return args
-		}
+	if toolargs.HasAnyFlag(args, map[string]bool{"-C": true, "--client": true}, sprayValueFlags) {
+		return args
 	}
-	return append(args, "--client", "req")
+	return toolargs.InsertBeforeDoubleDash(args, "--client", "req")
 }
 
 func withDefaultBoolFlag(args []string, flag string) []string {
-	for _, arg := range args {
-		if arg == flag || strings.HasPrefix(arg, flag+"=") {
-			return args
-		}
+	if toolargs.HasAnyFlag(args, map[string]bool{flag: true}, sprayValueFlags) {
+		return args
 	}
-	out := make([]string, 0, len(args)+1)
-	out = append(out, args...)
-	out = append(out, flag)
-	return out
+	return toolargs.InsertBeforeDoubleDash(args, flag)
 }
 
-func consumeStdinListFlag(args []string, stdin io.Reader) ([]string, []string, error) {
-	var urls []string
-	var readOnce bool
-	out := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		isStdin := false
-		if key, val, ok := strings.Cut(arg, "="); ok && (key == "-l" || key == "--list") && (val == "-" || val == "/dev/stdin") {
-			isStdin = true
-		} else if (arg == "-l" || arg == "--list") && i+1 < len(args) && (args[i+1] == "-" || args[i+1] == "/dev/stdin") {
-			isStdin = true
-			i++
-		}
-		if isStdin {
-			if !readOnce {
-				lines, err := readLines(stdin)
-				if err != nil {
-					return nil, nil, err
-				}
-				urls = lines
-				readOnce = true
-			}
-			continue
-		}
-		out = append(out, arg)
-	}
-	return out, urls, nil
+func hasExplicitSprayInput(args []string) bool {
+	return toolargs.HasAnyFlag(args, sprayExplicitInputFlags, sprayValueFlags)
 }
 
-func readLines(r io.Reader) ([]string, error) {
-	if r == nil {
-		return nil, fmt.Errorf("stdin is unavailable for '-' input")
-	}
-	var lines []string
-	scanner := bufio.NewScanner(r)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		lines = append(lines, line)
-	}
-	return lines, scanner.Err()
+var (
+	sprayBoolShortFlags = toolargs.GoFlagsBoolShortFlags(&spraycore.Option{})
+	sprayValueFlags     = toolargs.GoFlagsValueFlags(&spraycore.Option{})
+)
+
+var sprayFormatFlags = map[string]bool{
+	"-F": true, "--format": true,
+}
+
+var sprayExplicitInputFlags = map[string]bool{
+	"-u": true, "--url": true,
+	"-l": true, "--list": true,
+	"-i": true, "--cidr": true,
+	"--raw": true, "--resume": true,
+	"-c": true, "--config": true,
+	"-F": true, "--format": true,
+	"--print": true, "--init": true, "--version": true,
+}
+
+var sprayStreamListFlags = map[string]bool{
+	"-l": true, "--list": true,
+}
+
+var sprayStreamFlags = map[string]toolargs.StreamFlagSpec{
+	"--raw":         {Mode: toolargs.StreamFlagBytes, Target: true},
+	"--resume":      {Mode: toolargs.StreamFlagBytes, Target: true},
+	"-F":            {Mode: toolargs.StreamFlagBytes, Target: true},
+	"--format":      {Mode: toolargs.StreamFlagBytes, Target: true},
+	"-c":            {Mode: toolargs.StreamFlagBytes, Suffix: ".yaml"},
+	"--config":      {Mode: toolargs.StreamFlagBytes, Suffix: ".yaml"},
+	"--baseline":    {Mode: toolargs.StreamFlagLines},
+	"-d":            {Mode: toolargs.StreamFlagLines},
+	"--dict":        {Mode: toolargs.StreamFlagLines},
+	"-r":            {Mode: toolargs.StreamFlagBytes},
+	"--rules":       {Mode: toolargs.StreamFlagBytes},
+	"-R":            {Mode: toolargs.StreamFlagBytes},
+	"--append-rule": {Mode: toolargs.StreamFlagBytes},
+	"--append":      {Mode: toolargs.StreamFlagLines},
+	"--finger-file": {Mode: toolargs.StreamFlagBytes, Suffix: ".yaml"},
+}
+
+var sprayNonStreamFileFlags = map[string]bool{
+	"-f": true, "--file": true,
+	"--dump-file":      true,
+	"--extract-config": true,
+	"--poc-config":     true,
 }
 
 var sprayFileFlags = map[string]bool{
 	"--resume": true, "-c": true, "--config": true,
-	"-l": true, "--list": true, "--raw": true,
+	"-l": true, "--list": true, "--baseline": true, "--raw": true,
 	"-d": true, "--dict": true, "-r": true, "--rules": true,
 	"-R": true, "--append-rule": true, "--append": true,
-	"-f": true, "--file": true, "--dump-file": true, "--extract-config": true,
+	"-f": true, "--file": true, "--dump-file": true,
+	"-F": true, "--format": true,
+	"--extract-config": true, "--poc-config": true,
+}
+
+var sprayExistingFileFlags = map[string]bool{
+	"--finger-file": true,
 }
