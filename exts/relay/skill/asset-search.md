@@ -28,11 +28,16 @@ configured mode decides which backends are queried.
 
 ## DSL
 
-- Compare: `=` contains, `==` exact, `!=` exclude.
+- Compare: `=` contains, `==` exact, `!=` exclude, `*=` subdomain wildcard (below).
 - Combine: `&&` / `AND`, `||` / `OR`, parentheses. `&&` binds tighter than `||`.
 - Strings in double or single quotes; numbers may be bare (`port=443`).
 - `port` (1–65535), `status_code` (100–599) and `asn` (digits, an `AS` prefix
   is accepted) take a number only.
+- `port` also takes a range `"lo-hi"` of at most 100 ports: `port="8000-8010"`.
+- `*=` works only on `domain` and `host`, and only as `*.` plus a literal name:
+  `domain*="*.example.com"` finds every subdomain. Any other pattern
+  (`map*.example.com`, `*.example.*`, `?`) is `400 INVALID_DSL`.
+- `is_ipv6` takes `true` or `false`.
 - Limits: 4096 characters, parentheses nested 32 deep, 128 comparisons.
 
 | Field | Example | Notes |
@@ -48,6 +53,12 @@ configured mode decides which backends are queried.
 | `cert` | `cert="example.com"` | |
 | `status_code` | `status_code=200` | |
 | `icp` | `icp="京ICP备12345678号"` | Not every backend has ICP data |
+| `icon_url` | `icon_url="https://example.com"` | Favicon search on every backend: the relay downloads the icon (a site root means `/favicon.ico`) and searches by its hashes. Public http(s) only; `400 INVALID_ICON_URL` for a bad address, `400 ICON_FETCH_FAILED` when the download fails |
+| `icon_hash` | `icon_hash="-247388890,9a4abbd85e926d3bcbc5a32c3396f549"` | The mmh3 hash (signed integer) and/or the md5 hash (32 hex). Backends use different hashes, so pass both, or a backend that needs the other one is skipped. Prefer `icon_url` |
+| `os` | `os="centos"` | |
+| `city`, `region` | `city="Beijing"`, `region="Zhejiang"` | Region names differ per platform |
+| `is_ipv6` | `is_ipv6=true` | |
+| `cert_issuer`, `cert_subject` | `cert_issuer="Let's Encrypt"` | TLS certificate issuer / subject common name |
 
 Use these fields only; never write a vendor's native syntax. Anything else
 (`org:"x"`, an unknown field such as `domain.suffix=`) fails with
