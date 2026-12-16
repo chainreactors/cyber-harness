@@ -72,7 +72,7 @@ authorization rules:
 | `400 INVALID_*`, `MISSING_*`, `EMPTY_HASH`, `ICON_FETCH_FAILED`, `CAPTCHA_INPUT_*`, `SMS_FILTER_INVALID`, `SMS_PROJECT_INVALID`, `PROXY_GEO_INVALID`, `REQUEST_REJECTED`, `UNSUPPORTED_OPERATION` | Fix the parameter named in the message or hint (see the capability document) and retry once. |
 | `400 PROVIDER_NOT_ALLOWED` | The request named a provider (through `--body`). Remove it; use `--group` or the default routing group. |
 | `400 GROUP_NOT_FOUND`, `GROUP_DISABLED`, `CAPABILITY_MISMATCH` | The group you named cannot be used. Drop it so the default routing group chooses. |
-| `400 DSL_UNSUPPORTED_BY_GROUP`, `UNSUPPORTED_BY_GROUP` | No backend in the routing group can serve the request as asked. Drop the field, type, input, filter or option named in the message; do not retry it unchanged. |
+| `400 DSL_UNSUPPORTED_BY_GROUP`, `UNSUPPORTED_BY_GROUP` | No backend in the routing group can serve the request as asked. Drop the field, type, input, filter or option named in the message; do not retry it unchanged. On `fetch-web-page` it means page fetch is unavailable: stop fetching (see web.md). |
 | `400 INVALID_OPTION` | An `--options` value is invalid; fix or drop it. |
 | `400 PROXY_GEO_UNSUPPORTED`, `PROXY_SWITCH_UNSUPPORTED` | No backend can serve that exit location, or this exit's IP is fixed. Do not retry; see [proxy.md](proxy.md). |
 | `422 CAPTCHA_SOLVE_FAILED` | The captcha could not be solved. Check the inputs or refresh the captcha, and retry once. |

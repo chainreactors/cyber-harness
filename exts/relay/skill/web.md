@@ -64,6 +64,13 @@ scheme, port or path variants; fetch another search result instead, or report
 that the page is unavailable. A URL the backend refuses outright (an internal
 or reserved address, for example) is `400 REQUEST_REJECTED`.
 
+`400 UNSUPPORTED_BY_GROUP` on a fetch means no backend in the routing group can
+fetch pages right now (the ones left only search). It is not about this URL:
+do not retry it, and do not try other URLs, schemes or ports. Stop using
+`relay fetch-web-page` for the rest of the task, read the `summary` /
+`--include-content` text from `relay search-web` instead, and tell the user
+page fetch is unavailable on this relay.
+
 ## Rules
 
 - Knowledge lookup only: fetch public web pages served by a domain name on
