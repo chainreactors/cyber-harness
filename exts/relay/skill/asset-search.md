@@ -1,10 +1,12 @@
 # Asset search
 
 One DSL queries every asset-search backend behind the relay. Each backend
-translates it internally; the relay tries them in the routing group's
-configured order, fails over when one errors, and returns normalized assets.
-The relay does not say which backend answered, and a backend cannot be
-picked. Run `relay search-assets -h` for every field.
+translates it internally; the routing group's configured mode decides which
+backends run it (by default one answers and the next is tried when it fails;
+an operator may configure a group to query them all and merge the results),
+and the relay returns normalized assets. The relay does not say which backend
+answered, and neither a backend nor the routing mode can be picked per
+request. Run `relay search-assets -h` for every field.
 
 ## Unified search — `relay search-assets`
 
@@ -22,9 +24,15 @@ relay search-assets 'icp="京ICP备12345678号"'
 | `--format` | `flat` | Extension formats registered on this relay may also return typed `entities`; ask the operator which are enabled. An unknown one is `400 INVALID_FORMAT` |
 | `--cache=false` | cached 24h | Only when freshness matters |
 
-Never pass `--route-mode` (or `route_mode` in `--body`), even though `-h`
-still lists it: the parameter is being retired, and the routing group's
-configured mode decides which backends are queried.
+Never pass `--route-mode` (or `route_mode` in `--body`). `-h` still lists it,
+marked deprecated: the relay ignores it, and the routing group's configured
+mode decides which backends are queried.
+
+Results cover recent data only: backends that support a time window return
+assets seen in the last 30 days by default. The operator sets the window per
+backend; no request field changes it. An asset that is missing may just be
+older than the window: say so instead of concluding it does not exist, and
+ask the operator if the task needs older data.
 
 ## DSL
 
@@ -53,7 +61,7 @@ configured mode decides which backends are queried.
 | `cert` | `cert="example.com"` | |
 | `status_code` | `status_code=200` | |
 | `icp` | `icp="京ICP备12345678号"` | Not every backend has ICP data |
-| `icon_url` | `icon_url="https://example.com"` | Favicon search on every backend: the relay downloads the icon (a site root means `/favicon.ico`) and searches by its hashes. Public http(s) only; `400 INVALID_ICON_URL` for a bad address, `400 ICON_FETCH_FAILED` when the download fails |
+| `icon_url` | `icon_url="https://example.com"` | Favicon search on every backend: the relay downloads the icon (a site root means `/favicon.ico`; at most 1 MB within 10 s) and searches by its hashes. Public http(s) only, at most 4 per query; `400 INVALID_ICON_URL` for a bad address, `400 ICON_FETCH_FAILED` when the download fails. `explain-search` checks the address without downloading |
 | `icon_hash` | `icon_hash="-247388890,9a4abbd85e926d3bcbc5a32c3396f549"` | The mmh3 hash (signed integer) and/or the md5 hash (32 hex). Backends use different hashes, so pass both, or a backend that needs the other one is skipped. Prefer `icon_url` |
 | `os` | `os="centos"` | |
 | `city`, `region` | `city="Beijing"`, `region="Zhejiang"` | Region names differ per platform |
@@ -110,6 +118,9 @@ gets `403 SCOPE_DENIED`, not an empty result.
 - `400 INVALID_DSL`: syntax error, unknown field, a non-numeric value for a
   numeric field, or a query over the limits; the message says which.
 - `400 INVALID_SIZE` / `INVALID_PAGE`: lower `--size` or `--page`.
+- `400 INVALID_ICON_URL` / `ICON_FETCH_FAILED`: the `icon_url` is not a
+  public http(s) address, or the relay could not download the icon from it.
+  Fix the address, or pass the icon's hashes as `icon_hash` instead.
 - `400 DSL_UNSUPPORTED_BY_GROUP`: no backend in the routing group can run the
   query; remove the unsupported field or drop `--strict`.
 - `429 MAX_SIZE_EXCEEDED`: `--size` is above the key's limit; lower it.

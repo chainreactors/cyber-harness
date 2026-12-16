@@ -13,7 +13,7 @@ import (
 
 func main() {
 	ref := flag.String("ref", "", "cyber-relay commit whose docs/openapi.json the client follows")
-	fetch := flag.Bool("fetch", false, "download the spec at -ref before generating")
+	fetch := flag.Bool("fetch", false, "download the spec at -ref from GitHub chainreactors/cyber-relay before generating (that copy lags; prefer a local checkout)")
 	spec := flag.String("spec", filepath.Join("testdata", "openapi.json"), "local copy of the spec (not committed)")
 	out := flag.String("out", "api.gen.go", "generated file")
 	flag.Parse()
@@ -41,7 +41,7 @@ func run(ref string, fetch bool, spec, out string) error {
 	}
 	data, err := os.ReadFile(spec)
 	if err != nil {
-		return fmt.Errorf("%w (run with -fetch, or go generate ./tools/relay)", err)
+		return fmt.Errorf("%w (copy the spec from a local cyber-relay checkout: mkdir -p %s && git -C <cyber-relay> show %s:docs/openapi.json > %s)", err, filepath.Dir(spec), ref, spec)
 	}
 	src, err := gen.Generate(data, ref)
 	if err != nil {

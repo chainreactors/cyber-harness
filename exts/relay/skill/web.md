@@ -31,11 +31,11 @@ Extracts readable text from a **public documentation or article page**
 **Never use this command to access or probe assessment targets.** Do not pass
 bare IP URLs (`http://1.2.3.4/...`), non-standard ports (`:8086`, `:43355`),
 non-HTTP service ports (`:1883`), or target application/admin endpoints
-(`/seeyon/...`, `/console/`). Upstream web-search fetchers time out on
-unreachable or non-web endpoints and exhaust the `web_search` routing group
-(`503 UPSTREAM_GROUP_EXHAUSTED`). To probe or inspect a target service, use
-`curl`, `fetch`, scanners, or a browser directly (with `relay acquire-proxy`
-when an egress proxy is needed).
+(`/seeyon/...`, `/console/`). The third-party fetcher cannot reach them: the
+call waits out its timeout and returns an empty page with `fetch_error`
+(below), and the target URL is disclosed to that service. To probe or inspect
+a target service, use `curl`, `fetch`, scanners, or a browser directly (with
+`relay acquire-proxy` when an egress proxy is needed).
 
 ```bash
 relay fetch-web-page https://docs.example.com/security/advisory-2026
@@ -43,7 +43,26 @@ relay fetch-web-page https://docs.example.com/security/advisory-2026
 
 The URL is a public `http://` or `https://` page with a domain host, without
 `user:password@`, at most 8192 bytes (otherwise `400 INVALID_URL`). `--group`
-and `--cache=false` work as for search. The answer is `title` and `content`.
+and `--cache=false` work as for search. Some backends in the routing group
+only search; the relay sends fetches to the others.
+
+The answer is `title`, `content` and `routed_group`. When the backend cannot
+reach the page, the command still succeeds, with empty `title` and `content`
+and a `fetch_error` saying why:
+
+```json
+{"title": "", "content": "", "routed_group": "web_search", "fetch_error": "target page fetch timed out"}
+```
+
+- `target page fetch timed out`: the page did not answer in time.
+- `target page could not be fetched`: the page does not exist or cannot be
+  fetched (for example a 404).
+
+Check `fetch_error` before reading `content`: an empty answer with it is a
+failed fetch, not an empty page. It is not cached. Do not retry it with
+scheme, port or path variants; fetch another search result instead, or report
+that the page is unavailable. A URL the backend refuses outright (an internal
+or reserved address, for example) is `400 REQUEST_REJECTED`.
 
 ## Rules
 
