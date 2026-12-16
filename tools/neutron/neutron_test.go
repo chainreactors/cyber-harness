@@ -19,6 +19,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -357,5 +358,102 @@ http:
 		if _, err := cmd.Run(guarded, &coretool.Execution{Args: args, Stdout: &out, Stderr: &out}); err == nil {
 			t.Fatalf("neutron %v succeeded under WithAllowedFDs guard", args)
 		}
+	}
+}
+
+func TestNeutronInputFlagPositionalArgsCachedStdinAndSymlinkOutput(t *testing.T) {
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		_, _ = w.Write([]byte("matched-body"))
+	}))
+	defer srv.Close()
+
+	tmpl := &templates.Template{
+		Id: "body-match",
+		Info: templates.Info{
+			Name:     "Body Match",
+			Severity: "low",
+		},
+		RequestsHTTP: []*neutronhttp.Request{
+			{
+				Method: "GET",
+				Path:   []string{"{{BaseURL}}"},
+				Operators: operators.Operators{
+					Matchers: []*operators.Matcher{
+						{Type: "word", Words: []string{"matched-body"}},
+					},
+				},
+			},
+		},
+	}
+	engine := newTestNeutronEngine(t, tmpl)
+	cmd := New(engine, nil)
+	dir := t.TempDir()
+
+	// 1. Single-dash `-input <url>` normalizes to `--input` rather than `-i nput`.
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-input", srv.URL, "-id", "body-match", "-j"},
+		Dir:    dir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("neutron -input failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "body-match") {
+		t.Fatalf("neutron -input did not scan %s: %s", srv.URL, out.String())
+	}
+
+	// 2. Unexpected positional arguments must be rejected instead of silently ignored.
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-i", srv.URL, "stray-arg"},
+		Dir:    dir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err == nil || !strings.Contains(err.Error(), "unexpected positional") {
+		t.Fatalf("neutron stray positional arg err = %v, want unexpected positional error", err)
+	}
+
+	// 3. Repeated stdin consumers (`-t - -t -`) share cached stdin instead of draining to empty.
+	tmplYAML := "id: stdin-tmpl\ninfo:\n  name: Stdin Tmpl\n  severity: low\nhttp:\n  - method: GET\n    path:\n      - \"{{BaseURL}}\"\n    matchers:\n      - type: word\n        words:\n          - matched-body\n"
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-i", srv.URL, "-t", "-", "-t", "-", "-j"},
+		Dir:    dir,
+		Stdin:  strings.NewReader(tmplYAML),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("neutron -t - -t - failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "stdin-tmpl") {
+		t.Fatalf("neutron -t - -t - missed stdin template match: %s", out.String())
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// 4. Symlink `-o` pointing to an unforwarded /dev/fd/N must be rejected under WithAllowedFDs.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	fdLink := filepath.Join(dir, "out-fd-link")
+	if err := os.Symlink(fmt.Sprintf("/dev/fd/%d", w.Fd()), fdLink); err != nil {
+		t.Fatal(err)
+	}
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	out.Reset()
+	if _, err := cmd.Run(guarded, &coretool.Execution{
+		Args:   []string{"-i", srv.URL, "-id", "body-match", "-o", "out-fd-link"},
+		Dir:    dir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err == nil || !strings.Contains(err.Error(), "not forwarded") {
+		t.Fatalf("neutron -o <fd-symlink> err = %v, want unforwarded FD error", err)
 	}
 }

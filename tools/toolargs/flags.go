@@ -9,27 +9,42 @@ func BoolFlagEnabled(args []string, long string) bool {
 }
 
 // BoolFlagEnabledWith reports whether any boolean flag in targets is enabled
-// in args, stopping at "--" and skipping values of flags listed in valueFlags.
+// in args using last-flag-wins semantics, stopping at "--" and skipping values
+// of flags listed in valueFlags.
 func BoolFlagEnabledWith(args []string, targets, valueFlags map[string]bool) bool {
+	enabled := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
-			return false
+			break
+		}
+		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' {
+			short := arg[:2]
+			if arg[2] == '=' {
+				if targets[short] {
+					enabled = truthyFlagValue(arg[3:])
+				}
+				continue
+			}
+			if valueFlags[short] && !valueFlags[arg] {
+				continue
+			}
 		}
 		if key, val, ok := strings.Cut(arg, "="); ok {
 			if targets[key] {
-				return truthyFlagValue(val)
+				enabled = truthyFlagValue(val)
 			}
 			continue
 		}
 		if targets[arg] {
-			return true
+			enabled = true
+			continue
 		}
 		if valueFlags[arg] && i+1 < len(args) {
 			i++
 		}
 	}
-	return false
+	return enabled
 }
 
 // InsertBeforeDoubleDash inserts extra arguments before the first "--" token
@@ -114,20 +129,29 @@ func HasAnyFlag(args []string, targets, valueFlags map[string]bool) bool {
 		if arg == "--" {
 			return false
 		}
-		if key, _, ok := strings.Cut(arg, "="); ok {
-			if targets[key] {
-				return true
-			}
-			continue
-		}
 		if targets[arg] {
 			return true
 		}
 		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' {
 			short := arg[:2]
-			if targets[short] && valueFlags[short] && !valueFlags[arg] {
+			if arg[2] == '=' {
+				if targets[short] {
+					return true
+				}
+				continue
+			}
+			if valueFlags[short] && !valueFlags[arg] {
+				if targets[short] {
+					return true
+				}
+				continue
+			}
+		}
+		if key, _, ok := strings.Cut(arg, "="); ok {
+			if targets[key] {
 				return true
 			}
+			continue
 		}
 		if valueFlags[arg] && i+1 < len(args) {
 			i++
@@ -196,15 +220,10 @@ func ExpandGoFlagsShortArgs(args []string, boolShorts map[rune]bool, valueFlags 
 			continue
 		}
 
-		// Single-dash boolean short flag with explicit value (e.g. -L=true / -L=false).
+		// jessevdk/go-flags rejects "=value" on boolean flags; pass through intact
+		// so the parser reports a consistent error instead of dropping or mutating it.
 		if runes[1] == '=' && boolShorts[runes[0]] {
-			if repl, ok := expand[runes[0]]; ok {
-				if truthyFlagValue(string(runes[2:])) {
-					out = append(out, repl...)
-				}
-			} else {
-				out = append(out, arg)
-			}
+			out = append(out, arg)
 			continue
 		}
 

@@ -149,18 +149,7 @@ func TestReadTargetLinesFDPipeEOFAndCancel(t *testing.T) {
 	})
 }
 
-func TestExtractStreamListFlagsAndResolvePath(t *testing.T) {
-	flags := map[string]bool{"-l": true, "--list": true}
-	valueFlags := map[string]bool{"-l": true, "--list": true, "-p": true}
-	args := []string{"-p", "-l", "-l", "-", "--list=/dev/stdin", "-l", "regular.txt", "--", "-l", "-"}
-	rest, lines, consumed, err := ExtractStreamListFlags(t.Context(), args, flags, valueFlags, strings.NewReader("# c\n10.0.0.1\n10.0.0.2\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !consumed || !slices.Equal(rest, []string{"-p", "-l", "-l", "regular.txt", "--", "-l", "-"}) || !slices.Equal(lines, []string{"10.0.0.1", "10.0.0.2"}) {
-		t.Fatalf("ExtractStreamListFlags = rest=%q lines=%q consumed=%v", rest, lines, consumed)
-	}
-
+func TestResolvePathAndExistingPaths(t *testing.T) {
 	dir := t.TempDir()
 	for _, untouched := range []string{"-", "/dev/stdin", "/dev/fd/63", "/proc/self/fd/63"} {
 		if got := ResolvePath(untouched, dir); got != untouched {
@@ -392,7 +381,7 @@ func TestFlagHelpersRespectValueFlagsDoubleDashAndShortClusters(t *testing.T) {
 
 	// ExpandGoFlagsShortArgs splits valid clusters and expansions while leaving malformed forms & values intact.
 	got := ExpandGoFlagsShortArgs(
-		[]string{"-eL", "-evW", "-f/dev/stdout", "-p", "-eL", "-ef", "out.txt", "-ef=out2.txt", "-efOO", "--", "-eL"},
+		[]string{"-eL", "-evW", "-f/dev/stdout", "-p", "-eL", "-ef", "out.txt", "-ef=out2.txt", "-efOO", "-L=garbage", "-L=", "--", "-eL"},
 		boolShorts,
 		valueFlags,
 		expand,
@@ -405,9 +394,96 @@ func TestFlagHelpersRespectValueFlagsDoubleDashAndShortClusters(t *testing.T) {
 		"-e", "-f", "out.txt",
 		"-e", "-f=out2.txt",
 		"-efOO",
+		"-L=garbage",
+		"-L=",
 		"--", "-eL",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ExpandGoFlagsShortArgs = %q\nwant %q", got, want)
+	}
+
+	// BoolFlagEnabledWith follows last-flag-wins semantics and handles =bool & attached short value flags.
+	jsonTargets := map[string]bool{"-j": true, "--json": true}
+	if BoolFlagEnabledWith([]string{"-j", "--json=false"}, jsonTargets, valueFlags) {
+		t.Fatal("BoolFlagEnabledWith ignored trailing --json=false")
+	}
+	if !BoolFlagEnabledWith([]string{"--json=false", "-j"}, jsonTargets, valueFlags) {
+		t.Fatal("BoolFlagEnabledWith ignored trailing -j")
+	}
+	if BoolFlagEnabledWith([]string{"-j=false"}, jsonTargets, valueFlags) {
+		t.Fatal("BoolFlagEnabledWith misread -j=false as true")
+	}
+	if BoolFlagEnabledWith([]string{"-p-j"}, jsonTargets, valueFlags) {
+		t.Fatal("BoolFlagEnabledWith misread attached short value -p-j as -j")
+	}
+
+	// HasAnyFlag treats attached short value flags with '=' as the short flag, not the full left side.
+	uTargets := map[string]bool{"-u": true}
+	if !HasAnyFlag([]string{"-uhttp://host/?a=1"}, uTargets, map[string]bool{"-u": true}) {
+		t.Fatal("HasAnyFlag missed attached short flag -uhttp://host/?a=1")
+	}
+	if HasAnyFlag([]string{"-p", "-u"}, uTargets, map[string]bool{"-p": true, "-u": true}) {
+		t.Fatal("HasAnyFlag misread value of -p as -u")
+	}
+
+	// NormalizeFlags skips values after clustered short value flags (e.g. -je -timeout)
+	// without skipping the next arg after an attached short value (-uhttp://...).
+	normValueFlags := map[string]bool{"-e": true, "-u": true, "--timeout": true}
+	normAliases := map[string]string{"-to": "-timeout"}
+	normKnown := map[string]struct{}{"-timeout": {}}
+	normGot := NormalizeFlags(
+		[]string{"-je", "-timeout", "-uhttp://example.com", "-to", "5"},
+		normKnown, normAliases, normValueFlags,
+	)
+	normWant := []string{"-je", "-timeout", "-uhttp://example.com", "--timeout", "5"}
+	if !slices.Equal(normGot, normWant) {
+		t.Fatalf("NormalizeFlags = %q, want %q", normGot, normWant)
+	}
+}
+
+func TestCacheStdinAndWhitespaceOnlyAuxiliaryStreamBytes(t *testing.T) {
+	cached := CacheStdin(strings.NewReader("alpha\nbeta\n"))
+	first, err := ReadInputBytes(t.Context(), "-", cached)
+	if err != nil || string(first) != "alpha\nbeta\n" {
+		t.Fatalf("first ReadInputBytes = %q err=%v", first, err)
+	}
+	second, err := ReadTargetLines(t.Context(), "/dev/stdin", cached)
+	if err != nil || !slices.Equal(second, []string{"alpha", "beta"}) {
+		t.Fatalf("second ReadTargetLines = %q err=%v", second, err)
+	}
+
+	// Whitespace-only auxiliary StreamFlagBytes must keep its exact bytes verbatim
+	// instead of being truncated to 0 bytes.
+	specs := map[string]StreamFlagSpec{
+		"-f": {Mode: StreamFlagBytes, Target: false},
+	}
+	mat, err := MaterializeStreamFlags(t.Context(), []string{"-f", "-"}, specs, map[string]bool{"-f": true}, strings.NewReader(" \t\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mat.Cleanup()
+	if len(mat.Args) != 2 || mat.Args[0] != "-f" {
+		t.Fatalf("unexpected materialized args: %q", mat.Args)
+	}
+	data, err := os.ReadFile(mat.Args[1])
+	if err != nil || string(data) != " \t\n" {
+		t.Fatalf("auxiliary StreamFlagBytes = %q err=%v, want verbatim whitespace", data, err)
+	}
+
+	// Extended Linux /proc variants (/proc/.../task/<tid>/fd/N and /proc/.../root/...).
+	for _, p := range []string{
+		"/proc/self/task/12345/fd/4",
+		"/proc/thread-self/task/7/fd/4",
+		fmt.Sprintf("/proc/%d/task/99/fd/4", os.Getpid()),
+		"/proc/self/root/dev/fd/4",
+		"/proc/self/task/12/root/dev/fd/4",
+		"/proc/self/root/proc/self/fd/4",
+	} {
+		if fd, ok := ParseFDPath(p); !ok || fd != 4 {
+			t.Fatalf("ParseFDPath(%q) = (%d, %v), want (4, true)", p, fd, ok)
+		}
+	}
+	if !IsStdinPath("/proc/self/root/dev/stdin") {
+		t.Fatal("IsStdinPath missed /proc/self/root/dev/stdin")
 	}
 }

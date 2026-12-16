@@ -2,4 +2,9 @@
 
 package terminal
 
-const unixRecvFDFlags = 0
+import "golang.org/x/sys/unix"
+
+const (
+	unixRecvFDFlags           = 0
+	stdoutPipeClosePollEvents = int16(unix.POLLIN)
+)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -250,6 +251,74 @@ func TestGogoClusteredStdinFlagsWorkflowAndFDAllowlist(t *testing.T) {
 		{"-i", "127.0.0.1", "-p", "1", "--payload", fmt.Sprintf("k=/dev/fd/%d", r.Fd())},
 	} {
 		out.Reset()
+		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: dir, Stdout: &out, Stderr: &out}); err == nil {
+			t.Fatalf("gogo %v succeeded under WithAllowedFDs guard", badArgs)
+		}
+	}
+}
+
+func TestGogoPayloadResolutionSymlinkFDAndExistingEF(t *testing.T) {
+	dir := t.TempDir()
+	wordsFile := filepath.Join(dir, "words.txt")
+	if err := os.WriteFile(wordsFile, []byte("admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	yamlFile := filepath.Join(dir, "exploits.yaml")
+	if err := os.WriteFile(yamlFile, []byte("name: test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. --payload resolves existing relative file against workDir while leaving literal values untouched.
+	gotPayload, err := resolveAndValidateGogoPayloadFlags(t.Context(), []string{
+		"--payload", "k=words.txt",
+		"--payload=lit=not-a-file",
+	}, dir)
+	if err != nil {
+		t.Fatalf("resolveAndValidateGogoPayloadFlags: %v", err)
+	}
+	wantPayload := []string{"--payload", "k=" + wordsFile, "--payload=lit=not-a-file"}
+	if !reflect.DeepEqual(gotPayload, wantPayload) {
+		t.Fatalf("resolved payloads = %#v, want %#v", gotPayload, wantPayload)
+	}
+
+	// 2. --ef resolves existing files against workDir while keeping inline base64 strings intact.
+	efArgs := toolargs.ResolveRelativeExistingPaths([]string{"--ef", "exploits.yaml", "--ef", "bmFtZTogdGVzdAo="}, gogoExistingFileFlags, gogoValueFlags, dir)
+	wantEF := []string{"--ef", yamlFile, "--ef", "bmFtZTogdGVzdAo="}
+	if !reflect.DeepEqual(efArgs, wantEF) {
+		t.Fatalf("resolved --ef = %#v, want %#v", efArgs, wantEF)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// 3. Relative traversal and symlinks to unforwarded /dev/fd/N are rejected on --payload and --ef.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
+	fdLink := filepath.Join(dir, "fd-link")
+	if err := os.Symlink(fdPath, fdLink); err != nil {
+		t.Fatal(err)
+	}
+	relFD, err := filepath.Rel(dir, fdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := New(nil)
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, badArgs := range [][]string{
+		{"-i", "127.0.0.1", "-p", "1", "--payload", "k=fd-link"},
+		{"-i", "127.0.0.1", "-p", "1", "--payload", "k=" + relFD},
+		{"-i", "127.0.0.1", "-p", "1", "--ef", "fd-link"},
+		{"-i", "127.0.0.1", "-p", "1", "--ef", relFD},
+	} {
+		var out bytes.Buffer
 		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: dir, Stdout: &out, Stderr: &out}); err == nil {
 			t.Fatalf("gogo %v succeeded under WithAllowedFDs guard", badArgs)
 		}

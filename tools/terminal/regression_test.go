@@ -241,10 +241,10 @@ func TestDrainedContextIDIsRejectedAndCanceledCommandDrainsBeforeReturn(t *testi
 	bridge := bash.Bridge()
 	staleID := bridge.RegisterContext(t.Context(), &coretool.Execution{})
 	bridge.DrainContext(staleID, nil)
-	if _, _, _, _, admitted := bridge.acquireContext(staleID); admitted {
+	if _, _, _, _, _, admitted := bridge.acquireContext(staleID); admitted {
 		t.Fatal("stale drained ContextID was admitted instead of rejected")
 	}
-	if _, _, _, _, admitted := bridge.acquireContext("nonexistent-id"); admitted {
+	if _, _, _, _, _, admitted := bridge.acquireContext("nonexistent-id"); admitted {
 		t.Fatal("unknown non-empty ContextID was admitted instead of rejected")
 	}
 
@@ -348,32 +348,32 @@ func TestQuoteCommandLinePreventsShellInjection(t *testing.T) {
 	t.Run("cmd_quoting_and_multiline", func(t *testing.T) {
 		cmdShell := ShellInfo{Kind: "cmd", Binary: "cmd.exe", POSIX: false}
 		// Must not leave unescaped '"' or unneutralized '%PATH%' inside cmd quotes.
-		inj := quoteCmdArg(`a" & calc & "b`)
+		inj := quoteCmdArgMode(`a" & calc & "b`, false)
 		if inj != `"a"\^"" & calc & "\^""b"` {
 			t.Fatalf("cmd quote injection escaping = %s", inj)
 		}
-		pct := quoteCmdArg(`%PATH%`)
+		pct := quoteCmdArgMode(`%PATH%`, false)
 		if pct != `^%"PATH"^%` {
 			t.Fatalf("cmd percent escaping = %s", pct)
 		}
-		bsq := quoteCmdArg(`foo\"bar`)
+		bsq := quoteCmdArgMode(`foo\"bar`, false)
 		if bsq != `"foo\\"\^""bar"` {
 			t.Fatalf("cmd backslash+quote escaping = %s", bsq)
 		}
 		// Backslashes immediately after '"' or '%' must be placed AFTER the opening '"'
 		// so they cannot escape the opening quote for CommandLineToArgvW.
-		if got := quoteCmdArg(`a"\ hello`); got != `"a"\^""\ hello"` {
-			t.Fatalf(`quoteCmdArg(a"\ hello) = %s`, got)
+		if got := quoteCmdArgMode(`a"\ hello`, false); got != `"a"\^""\ hello"` {
+			t.Fatalf(`quoteCmdArgMode(a"\ hello) = %s`, got)
 		}
-		if got := quoteCmdArg(`a%\ hello`); got != `"a"^%"\ hello"` {
-			t.Fatalf(`quoteCmdArg(a%%\ hello) = %s`, got)
+		if got := quoteCmdArgMode(`a%\ hello`, false); got != `"a"^%"\ hello"` {
+			t.Fatalf(`quoteCmdArgMode(a%%\ hello) = %s`, got)
 		}
-		if got := quoteCmdArg(`a"\&calc`); got != `"a"\^""\&calc"` {
-			t.Fatalf(`quoteCmdArg(a"\&calc) = %s`, got)
+		if got := quoteCmdArgMode(`a"\&calc`, false); got != `"a"\^""\&calc"` {
+			t.Fatalf(`quoteCmdArgMode(a"\&calc) = %s`, got)
 		}
 		// Newlines must be neutralized so they cannot inject commands into cmd.exe.
-		if got := quoteCmdArg("http://x\r\ncalc.exe"); strings.ContainsAny(got, "\r\n") || got != `"http://x calc.exe"` {
-			t.Fatalf("quoteCmdArg did not neutralize newline: %q", got)
+		if got := quoteCmdArgMode("http://x\r\ncalc.exe", false); strings.ContainsAny(got, "\r\n") || got != `"http://x calc.exe"` {
+			t.Fatalf("quoteCmdArgMode did not neutralize newline: %q", got)
 		}
 		if got := cmdTempScriptCommandLine(`C:\Users\A & B\temp.cmd`); got != `cmd.exe /D /Q /V:OFF /S /C ""C:\Users\A & B\temp.cmd""` {
 			t.Fatalf("cmdTempScriptCommandLine = %q", got)
@@ -1163,7 +1163,7 @@ func TestBridgeHostEnvClearsAmbientContextAndPreservesGORACE(t *testing.T) {
 
 func TestBridgeExitCodeDoesNotMaskNonCanceledErrors(t *testing.T) {
 	var stderr bytes.Buffer
-	code := bridgeExitCode(errors.New("plain failure"), context.Background(), &stderr)
+	code := bridgeExitCode(errors.New("plain failure"), context.Background(), 0, &stderr)
 	if code != 1 || !strings.Contains(stderr.String(), "plain failure") {
 		t.Fatalf("plain failure: code=%d stderr=%q", code, stderr.String())
 	}
@@ -1376,4 +1376,212 @@ func TestDrainContextBrokenPipeSlowCleanupAndTmuxSubdirAndQuoting(t *testing.T) 
 			t.Fatalf("windowsResolveExts(tool.exe) = %q", extsExe)
 		}
 	})
+}
+
+func TestBridgeContextTokenBindingPreventsScopeEscapeAndImpersonation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell env override syntax")
+	}
+	reg, _ := loadTestRegistry(t, commandBatch(coretool.Command{
+		Name: "ctxprobe",
+		Run: func(_ context.Context, e *coretool.Execution) (any, error) {
+			fmt.Fprintln(e.Stdout, "ran")
+			return nil, nil
+		},
+	}))
+	bash := NewBashTool(t.TempDir(), 10, nil)
+	bash.SetCommandRegistry(reg)
+	defer bash.Close()
+
+	// 1. Clearing CYBER_CMD_CTX inside a scoped shell must fail authentication
+	// instead of downgrading to the unscoped bridge context.
+	info, out := runAdapterCommand(t, bash, t.Context(), `CYBER_CMD_CTX="" ctxprobe`, bash.workDir)
+	if info.ExitStatus() == 0 || strings.Contains(out, "ran") {
+		t.Fatalf("CYBER_CMD_CTX='' unexpectedly bypassed context token binding: exit=%d out=%q", info.ExitStatus(), out)
+	}
+
+	// 2. Forging another active ContextID with the current context's token must fail.
+	b := bash.Bridge()
+	otherID := b.RegisterContext(t.Context(), nil)
+	defer b.DrainContext(otherID, nil)
+	info2, out2 := runAdapterCommand(t, bash, t.Context(), fmt.Sprintf(`CYBER_CMD_CTX=%q ctxprobe`, otherID), bash.workDir)
+	if info2.ExitStatus() == 0 || strings.Contains(out2, "ran") {
+		t.Fatalf("forged CYBER_CMD_CTX=%q unexpectedly succeeded: exit=%d out=%q", otherID, info2.ExitStatus(), out2)
+	}
+
+	// 3. Normal scoped call still succeeds.
+	info3, out3 := runAdapterCommand(t, bash, t.Context(), `ctxprobe`, bash.workDir)
+	if info3.ExitStatus() != 0 || shellOutput(out3) != "ran" {
+		t.Fatalf("normal scoped call failed: exit=%d out=%q", info3.ExitStatus(), out3)
+	}
+}
+
+func TestBridgeAttachedShortFlagProcSubEarlyExitAndSIGTERM(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process substitution and SIGTERM test")
+	}
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not installed")
+	}
+
+	reg, _ := loadTestRegistry(t, commandBatch(
+		coretool.Command{
+			Name: "fdread",
+			Run: func(ctx context.Context, e *coretool.Execution) (any, error) {
+				if len(e.Args) == 0 {
+					return nil, fmt.Errorf("missing arg")
+				}
+				arg := e.Args[0]
+				if len(arg) > 2 && arg[0] == '-' {
+					arg = arg[2:]
+				}
+				data, rerr := toolargs.ReadInputBytes(ctx, arg, e.Stdin)
+				if rerr != nil {
+					return nil, rerr
+				}
+				_, _ = e.Stdout.Write(data)
+				return nil, nil
+			},
+		},
+		coretool.Command{
+			Name: "stream_pause",
+			Run: func(ctx context.Context, e *coretool.Execution) (any, error) {
+				fmt.Fprintln(e.Stdout, "first-line")
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(3 * time.Second):
+					fmt.Fprintln(e.Stdout, "second-line")
+					return nil, nil
+				}
+			},
+		},
+		coretool.Command{
+			Name: "coop_term",
+			Run: func(ctx context.Context, e *coretool.Execution) (any, error) {
+				fmt.Fprintln(e.Stdout, "READY")
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		},
+	))
+	bash := NewBashTool(t.TempDir(), 10, nil)
+	bash.SetCommandRegistry(reg)
+	bash.shell = ShellInfo{Kind: "bash", Binary: bashPath, POSIX: true}
+	defer bash.Close()
+
+	// 1. Attached short-flag process substitution (-l<(printf ...)) forwards FD cleanly.
+	info, out := runAdapterCommand(t, bash, t.Context(), `fdread -l<(printf 'attached-ok\n')`, bash.workDir)
+	if info.ExitStatus() != 0 || shellOutput(out) != "attached-ok" {
+		t.Fatalf("attached short-flag procsub = exit=%d out=%q", info.ExitStatus(), out)
+	}
+
+	// 2. Early-exiting consumer on process substitution (head -n 1 <(stream_pause))
+	// must NOT fail with exit 125 when upstream pauses >100ms before next write.
+	info2, out2 := runAdapterCommand(t, bash, t.Context(), `head -n 1 <(stream_pause)`, bash.workDir)
+	if info2.ExitStatus() != 0 || shellOutput(out2) != "first-line" {
+		t.Fatalf("early-exiting consumer procsub = exit=%d out=%q", info2.ExitStatus(), out2)
+	}
+
+	// 3. Cooperative SIGTERM returns 143 (not 130).
+	info3, out3 := runAdapterCommand(t, bash, t.Context(), `coop_term & pid=$!; sleep 0.2; kill -TERM "$pid"; wait "$pid"`, bash.workDir)
+	if info3.ExitStatus() != 143 {
+		t.Fatalf("cooperative SIGTERM = exit=%d out=%q, want exit 143", info3.ExitStatus(), out3)
+	}
+}
+
+func TestShellExtractionWindowsCaseAndReservedShellFiltering(t *testing.T) {
+	posix := ShellInfo{Kind: "bash", Binary: "/bin/bash", POSIX: true}
+	pwsh := ShellInfo{Kind: "pwsh", Binary: "pwsh.exe", POSIX: false}
+	cmdShell := ShellInfo{Kind: "cmd", Binary: "cmd.exe", POSIX: false}
+
+	// PowerShell doubled double-quotes, array commas, --%, --, and -param:.
+	if argv, ok := extractSimpleCommand(`tool "a""b"`, pwsh, false); !ok || !slices.Equal(argv, []string{"tool", `a"b`}) {
+		t.Fatalf(`pwsh doubled double-quote = %q ok=%v`, argv, ok)
+	}
+	for _, reject := range []string{`tool a,b`, `tool --% foo`, `tool -- foo`, `tool -param:val`} {
+		if argv, ok := extractSimpleCommand(reject, pwsh, false); ok {
+			t.Fatalf("pwsh extractSimpleCommand(%q) unexpectedly accepted: %q", reject, argv)
+		}
+	}
+	// cmd.exe doubled double-quotes and @ suppression prefix.
+	for _, reject := range []string{`tool "a""b"`, `@echo hi`} {
+		if argv, ok := extractSimpleCommand(reject, cmdShell, false); ok {
+			t.Fatalf("cmd extractSimpleCommand(%q) unexpectedly accepted: %q", reject, argv)
+		}
+	}
+	// POSIX reserved words must be recognized as shell builtins.
+	for _, kw := range []string{"time", "if", "for", "while", "until", "case", "coproc", "[[", "function"} {
+		if !isShellBuiltin(posix, kw) {
+			t.Fatalf("isShellBuiltin(posix, %q) = false, want true", kw)
+		}
+	}
+
+	// Windows .exe and case-insensitivity in isBridgeCommandForShell & classifyTmuxControl,
+	// plus reservedShellNames exclusion in commandNames & isBridgeCommand.
+	reg, _ := loadTestRegistry(t, commandBatch(
+		coretool.Command{Name: "tmux", Run: func(context.Context, *coretool.Execution) (any, error) { return nil, nil }},
+		coretool.Command{Name: "gogo", Run: func(context.Context, *coretool.Execution) (any, error) { return nil, nil }},
+		coretool.Command{Name: "bash", Run: func(context.Context, *coretool.Execution) (any, error) { return nil, nil }},
+	))
+	bash := NewBashTool(t.TempDir(), 10, nil)
+	bash.SetCommandRegistry(reg)
+	defer bash.Close()
+
+	if slices.Contains(bash.commandNames(), "bash") {
+		t.Fatalf("commandNames() leaked reserved shell name bash: %q", bash.commandNames())
+	}
+	if bash.isBridgeCommandForShell("bash", posix) || bash.isBridgeCommandForShell("BASH.EXE", pwsh) {
+		t.Fatal("isBridgeCommandForShell accepted reserved shell name")
+	}
+	if !bash.isBridgeCommandForShell("gogo.exe", pwsh) || !bash.isBridgeCommandForShell("GOGO.EXE", cmdShell) {
+		t.Fatal("isBridgeCommandForShell missed Windows .exe / case-insensitive bridge command")
+	}
+	if kind := bash.classifyTmuxControl(`TMUX.EXE capture-pane -t s1 --full`, pwsh); kind != tmuxFullCaptureKind {
+		t.Fatalf("classifyTmuxControl(TMUX.EXE --full) = %q, want %q", kind, tmuxFullCaptureKind)
+	}
+	if kind := bash.classifyTmuxControl(`tmux.exe ls`, cmdShell); kind != tmuxControlKind {
+		t.Fatalf("classifyTmuxControl(tmux.exe ls) = %q, want %q", kind, tmuxControlKind)
+	}
+}
+
+func TestPipeDrainReaderDoesNotConsumeHardBudgetDuringSlowDownstreamWrites(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	pr := newPipeDrainReader(r)
+	defer pr.closeNow()
+
+	// Simulate an active downstream writer (readState == 0: not blocked in f.Read)
+	// while the child shell has exited and an orphan still holds the write end open.
+	pr.readState.Store(0)
+	drainDone := make(chan error, 1)
+	go func() {
+		drainDone <- pr.drainAfterExit()
+	}()
+
+	// Wait longer than orphanPumpIdleGrace: drainAfterExit must NOT close the pipe
+	// while readState == 0 (caller is busy writing to a slow downstream sink).
+	select {
+	case err := <-drainDone:
+		t.Fatalf("drainAfterExit closed pipe prematurely while readState == 0: err=%v", err)
+	case <-time.After(orphanPumpIdleGrace + 150*time.Millisecond):
+	}
+
+	// Once the reader blocks on the quiet pipe (readState > 0), drainAfterExit
+	// should close it after orphanPumpIdleGrace.
+	pr.readState.Store(time.Now().UnixNano())
+	select {
+	case err := <-drainDone:
+		if err != nil && !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("drainAfterExit error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("drainAfterExit did not close quiet pipe once reader blocked")
+	}
 }

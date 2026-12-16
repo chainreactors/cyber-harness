@@ -73,17 +73,25 @@ func (c *Command) do(ctx context.Context, req *Request, egress coretool.Egress, 
 			proxyURL = "http://" + proxyURL
 		}
 	}
-	client, err := c.buildClient(proxyURL, caPath, req)
+	setupCtx := ctx
+	setupCancel := func() {}
+	if req.MaxTime > 0 {
+		setupCtx, setupCancel = context.WithTimeout(ctx, req.MaxTime)
+	}
+	client, err := c.buildClient(setupCtx, workDir, proxyURL, caPath, req)
 	if err != nil {
+		setupCancel()
+		if ctx.Err() == nil && isTimeoutError(err) {
+			return fmt.Errorf("curl: (28) %w", err)
+		}
 		return err
 	}
 	// Each invocation owns its transport, including mapping-specific tunnels.
 	defer client.Transport.(*http.Transport).CloseIdleConnections()
-	trace, err := openASCIITrace(ctx, req.TraceASCII, workDir, stdout, stderr)
-	if err != nil {
-		return err
-	}
-	if trace != nil {
+
+	var trace *asciiTrace
+	if req.TraceASCII != "" {
+		trace = &asciiTrace{path: req.TraceASCII, workDir: workDir, stdout: stdout, stderr: stderr}
 		defer func() { _ = trace.Close() }()
 	}
 	responses := make([]http.Response, 0, 1)
@@ -91,21 +99,17 @@ func (c *Command) do(ctx context.Context, req *Request, egress coretool.Egress, 
 
 	target, err := url.Parse(strings.TrimSpace(req.URL))
 	if err != nil || target.Scheme == "" || target.Host == "" {
+		setupCancel()
 		return fmt.Errorf("curl: (3) URL rejected: %s", req.URL)
 	}
 	if !req.PathAsIs {
 		normalizeCurlURLPath(target)
 	}
 
-	setupCtx := ctx
-	setupCancel := func() {}
-	if req.MaxTime > 0 {
-		setupCtx, setupCancel = context.WithTimeout(ctx, req.MaxTime)
-	}
 	body, contentType, err := buildBody(setupCtx, req, target, workDir, stdin)
 	if err != nil {
 		setupCancel()
-		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		if ctx.Err() == nil && isTimeoutError(err) {
 			return fmt.Errorf("curl: (28) %w", err)
 		}
 		return err
@@ -128,7 +132,7 @@ func (c *Command) do(ctx context.Context, req *Request, egress coretool.Egress, 
 	if req.CookieIn != "" {
 		if err := seedCookies(setupCtx, client.Jar, target, req.CookieIn, workDir, stdin); err != nil {
 			setupCancel()
-			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			if ctx.Err() == nil && isTimeoutError(err) {
 				return fmt.Errorf("curl: (28) %w", err)
 			}
 			return err
@@ -152,10 +156,11 @@ func (c *Command) do(ctx context.Context, req *Request, egress coretool.Egress, 
 	}
 
 	var out io.Writer
-	var closeOut func()
+	var closeOut func() error
+	var outPersistent bool
 	defer func() {
 		if closeOut != nil {
-			closeOut()
+			_ = closeOut()
 		}
 	}()
 	headersDumped := false
@@ -182,11 +187,19 @@ func (c *Command) do(ctx context.Context, req *Request, egress coretool.Egress, 
 		var written int64
 		// End the body and timeout lifetime before waiting or starting a retry.
 		err = func() error {
+			if trace != nil {
+				if err := trace.ensureOpen(attemptCtx, attempt > 0); err != nil {
+					return err
+				}
+			}
 			if req.Verbose && !req.Silent {
 				writeVerboseRequest(stderr, request)
 			}
 			attemptResp, exchangeErr := client.Do(request)
 			if exchangeErr != nil {
+				if trace != nil && trace.err() != nil {
+					return formatCurlOutputError("write trace-ascii", req.TraceASCII, trace.err())
+				}
 				if isTimeoutError(exchangeErr) {
 					return fmt.Errorf("curl: (28) %w", exchangeErr)
 				}
@@ -207,14 +220,16 @@ func (c *Command) do(ctx context.Context, req *Request, egress coretool.Egress, 
 				return nil
 			}
 			if out == nil {
-				out, closeOut, exchangeErr = outputWriter(ctx, req, workDir, stdout, stderr)
+				out, closeOut, outPersistent, exchangeErr = outputWriter(attemptCtx, req, workDir, stdout, stderr)
 				if exchangeErr != nil {
 					return exchangeErr
 				}
 			}
 			if req.Include {
 				for i := range responses {
-					writeStatusAndHeaders(out, &responses[i])
+					if werr := writeStatusAndHeaders(out, &responses[i]); werr != nil {
+						return formatCurlOutputError("write", req.Output, werr)
+					}
 				}
 			}
 			if failed {
@@ -226,13 +241,38 @@ func (c *Command) do(ctx context.Context, req *Request, egress coretool.Egress, 
 				written, exchangeErr = copyResponse(out, resp.Body, req.NoBuffer)
 			}
 			if exchangeErr != nil {
+				if trace != nil && trace.err() != nil {
+					return formatCurlOutputError("write trace-ascii", req.TraceASCII, trace.err())
+				}
 				if isTimeoutError(exchangeErr) {
 					return fmt.Errorf("curl: (28) %w", exchangeErr)
 				}
 				return fmt.Errorf("curl: (56) %w", exchangeErr)
 			}
+			if trace != nil && trace.err() != nil {
+				return formatCurlOutputError("write trace-ascii", req.TraceASCII, trace.err())
+			}
+			if !outPersistent && closeOut != nil {
+				cerr := closeOut()
+				out, closeOut = nil, nil
+				if cerr != nil {
+					return formatCurlOutputError("close", req.Output, cerr)
+				}
+			}
 			return nil
 		}()
+		// Non-persistent pipe/FIFO writers are bound to attemptCtx; close them
+		// before canceling attemptCtx so retries open fresh writers cleanly.
+		if !outPersistent && closeOut != nil {
+			_ = closeOut()
+			out, closeOut = nil, nil
+		}
+		if trace != nil && !trace.persistent {
+			cerr := trace.Close()
+			if err == nil && cerr != nil {
+				err = formatCurlOutputError("close trace-ascii", req.TraceASCII, cerr)
+			}
+		}
 		cancel()
 
 		transient := isTimeoutError(err) || (err == nil && retryableStatus(resp.StatusCode))
@@ -270,10 +310,22 @@ func (c *Command) do(ctx context.Context, req *Request, egress coretool.Egress, 
 		if err != nil {
 			return err
 		}
+		if closeOut != nil {
+			cerr := closeOut()
+			out, closeOut = nil, nil
+			if cerr != nil {
+				return formatCurlOutputError("close", req.Output, cerr)
+			}
+		}
+		if trace != nil {
+			if cerr := trace.Close(); cerr != nil {
+				return formatCurlOutputError("close trace-ascii", req.TraceASCII, cerr)
+			}
+		}
 		if req.Fail && resp.StatusCode >= http.StatusBadRequest {
 			return c.failResponse(ctx, client, req, resp, workDir, stdout, stderr)
 		}
-		if err := persistResponseCookies(ctx, c, client, req, resp, workDir, stdout, stderr); err != nil {
+		if err := persistResponseCookies(ctx, client, req, resp, workDir, stdout, stderr); err != nil {
 			return err
 		}
 		if req.WriteOut != "" {
@@ -285,7 +337,7 @@ func (c *Command) do(ctx context.Context, req *Request, egress coretool.Egress, 
 }
 
 func (c *Command) failResponse(ctx context.Context, client *http.Client, req *Request, resp *http.Response, workDir string, stdout, stderr io.Writer) error {
-	if err := persistResponseCookies(ctx, c, client, req, resp, workDir, stdout, stderr); err != nil {
+	if err := persistResponseCookies(ctx, client, req, resp, workDir, stdout, stderr); err != nil {
 		return err
 	}
 	if req.WriteOut != "" {
@@ -296,20 +348,30 @@ func (c *Command) failResponse(ctx context.Context, client *http.Client, req *Re
 }
 
 func isTimeoutError(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || os.IsTimeout(err) {
 		return true
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
-func (c *Command) buildClient(proxyURL, caPath string, req *Request) (*http.Client, error) {
+func formatCurlOutputError(op, name string, err error) error {
+	if isTimeoutError(err) {
+		return fmt.Errorf("curl: (28) %w", err)
+	}
+	if name == "" {
+		return fmt.Errorf("curl: (23) Failed to %s output: %w", op, err)
+	}
+	return fmt.Errorf("curl: (23) Failed to %s %q: %w", op, name, err)
+}
+
+func (c *Command) buildClient(ctx context.Context, workDir, proxyURL, caPath string, req *Request) (*http.Client, error) {
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
 	switch {
 	case req.Insecure:
 		tlsConfig.InsecureSkipVerify = true
 	case caPath != "":
-		pool, err := caPool(caPath)
+		pool, err := caPool(ctx, workDir, caPath)
 		if err != nil {
 			return nil, err
 		}
@@ -376,8 +438,8 @@ func (c *Command) buildClient(proxyURL, caPath string, req *Request) (*http.Clie
 
 // caPool builds a root pool seeded from the system pool plus the hub CA, so the
 // tool trusts intercepted HTTPS without losing trust in the rest of the world.
-func caPool(caPath string) (*x509.CertPool, error) {
-	pem, err := os.ReadFile(caPath)
+func caPool(ctx context.Context, workDir, caPath string) (*x509.CertPool, error) {
+	pem, err := toolargs.ReadInputBytes(ctx, toolargs.ResolvePath(caPath, workDir), nil)
 	if err != nil {
 		return nil, fmt.Errorf("curl: read CA bundle: %w", err)
 	}
@@ -588,16 +650,24 @@ func applyHeaders(httpReq *http.Request, req *Request, contentType string) {
 	}
 }
 
-func outputWriter(ctx context.Context, req *Request, workDir string, stdout, stderr io.Writer) (io.Writer, func(), error) {
+func outputWriter(ctx context.Context, req *Request, workDir string, stdout, stderr io.Writer) (io.Writer, func() error, bool, error) {
 	if req.Output == "" {
-		return stdout, func() {}, nil
+		return stdout, func() error { return nil }, true, nil
 	}
 	path := toolargs.ResolvePath(req.Output, workDir)
 	w, err := toolargs.OpenOutput(ctx, path, false, stdout, stderr)
 	if err != nil {
-		return nil, nil, fmt.Errorf("curl: (23) Failed to create %q: %w", req.Output, err)
+		return nil, nil, false, formatCurlOutputError("create", req.Output, err)
 	}
-	return w, func() { _ = w.Close() }, nil
+	// Regular files and stdout/stderr streams stay open across retries;
+	// non-regular pipes/FIFOs are scoped to one attemptCtx.
+	persistent := req.Output == "-" || toolargs.IsStdoutPath(path) || toolargs.IsStderrPath(path)
+	if !persistent {
+		if _, ok := w.(*os.File); ok {
+			persistent = true
+		}
+	}
+	return w, w.Close, persistent, nil
 }
 
 type capturingTransport struct {
@@ -613,6 +683,9 @@ func (t *capturingTransport) RoundTrip(req *http.Request) (*http.Response, error
 		if len(body) > 0 {
 			t.trace.block("=>", "Send data", body)
 		}
+		if err := t.trace.err(); err != nil {
+			return nil, err
+		}
 	}
 	resp, err := t.base.RoundTrip(req)
 	if err == nil && resp != nil && t.responses != nil {
@@ -625,6 +698,10 @@ func (t *capturingTransport) RoundTrip(req *http.Request) (*http.Response, error
 		for _, header := range traceResponseHeaderBlocks(resp) {
 			t.trace.block("<=", "Recv header", header)
 		}
+		if terr := t.trace.err(); terr != nil {
+			_ = resp.Body.Close()
+			return nil, terr
+		}
 		if resp.Body != nil {
 			resp.Body = &traceReadCloser{ReadCloser: resp.Body, trace: t.trace}
 		}
@@ -636,30 +713,70 @@ func (t *capturingTransport) RoundTrip(req *http.Request) (*http.Response, error
 // separate from the Hub observation path: tracing copies the request and
 // response but never changes attribution or transport routing.
 type asciiTrace struct {
-	mu     sync.Mutex
-	w      io.Writer
-	closef func() error
+	mu         sync.Mutex
+	path       string
+	workDir    string
+	stdout     io.Writer
+	stderr     io.Writer
+	w          io.Writer
+	closef     func() error
+	persistent bool
+	werr       error
 }
 
-func openASCIITrace(ctx context.Context, path, workDir string, stdout, stderr io.Writer) (*asciiTrace, error) {
-	if path == "" {
-		return nil, nil
+func (t *asciiTrace) ensureOpen(ctx context.Context, appendMode bool) error {
+	if t == nil || t.path == "" {
+		return nil
 	}
-	if path == "%" {
-		return &asciiTrace{w: stderr}, nil
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.werr = nil
+	if t.w != nil {
+		return nil
 	}
-	w, err := toolargs.OpenOutput(ctx, toolargs.ResolvePath(path, workDir), false, stdout, stderr)
+	if t.path == "%" {
+		t.w = t.stderr
+		t.persistent = true
+		return nil
+	}
+	resolved := toolargs.ResolvePath(t.path, t.workDir)
+	w, err := toolargs.OpenOutput(ctx, resolved, appendMode, t.stdout, t.stderr)
 	if err != nil {
-		return nil, fmt.Errorf("curl: (23) Failed to create trace-ascii %q: %w", path, err)
+		return formatCurlOutputError("create trace-ascii", t.path, err)
 	}
-	return &asciiTrace{w: w, closef: w.Close}, nil
+	t.w = w
+	t.closef = w.Close
+	t.persistent = t.path == "-" || toolargs.IsStdoutPath(resolved) || toolargs.IsStderrPath(resolved)
+	if !t.persistent {
+		if _, ok := w.(*os.File); ok {
+			t.persistent = true
+		}
+	}
+	return nil
+}
+
+func (t *asciiTrace) err() error {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.werr
 }
 
 func (t *asciiTrace) Close() error {
-	if t == nil || t.closef == nil {
+	if t == nil {
 		return nil
 	}
-	return t.closef()
+	t.mu.Lock()
+	closef := t.closef
+	t.w = nil
+	t.closef = nil
+	t.mu.Unlock()
+	if closef == nil {
+		return nil
+	}
+	return closef()
 }
 
 func (t *asciiTrace) info(format string, args ...any) {
@@ -672,7 +789,12 @@ func (t *asciiTrace) writef(format string, args ...any) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	_, _ = fmt.Fprintf(t.w, format, args...)
+	if t.w == nil || t.werr != nil {
+		return
+	}
+	if _, err := fmt.Fprintf(t.w, format, args...); err != nil {
+		t.werr = err
+	}
 }
 
 // block renders the same useful shape as curl's ASCII trace: a direction and
@@ -687,7 +809,13 @@ func (t *asciiTrace) block(direction, event string, data []byte) {
 	const width = 64
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	fmt.Fprintf(t.w, "%s %s, %d bytes (0x%x)\n", direction, event, len(data), len(data))
+	if t.w == nil || t.werr != nil {
+		return
+	}
+	if _, err := fmt.Fprintf(t.w, "%s %s, %d bytes (0x%x)\n", direction, event, len(data), len(data)); err != nil {
+		t.werr = err
+		return
+	}
 	for offset := 0; offset < len(data); {
 		lineOffset := offset
 		line := make([]byte, 0, width)
@@ -711,7 +839,10 @@ func (t *asciiTrace) block(direction, event string, data []byte) {
 			}
 		}
 		if len(line) > 0 {
-			fmt.Fprintf(t.w, "%04x: %s\n", lineOffset, line)
+			if _, err := fmt.Fprintf(t.w, "%04x: %s\n", lineOffset, line); err != nil {
+				t.werr = err
+				return
+			}
 		}
 		offset = nextOffset
 	}
@@ -726,6 +857,9 @@ func (r *traceReadCloser) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
 	if n > 0 && r.trace != nil {
 		r.trace.block("<=", "Recv data", p[:n])
+		if terr := r.trace.err(); terr != nil {
+			return n, terr
+		}
 	}
 	return n, err
 }
@@ -807,27 +941,33 @@ func dumpResponseHeaders(ctx context.Context, req *Request, responses []http.Res
 	path := toolargs.ResolvePath(req.DumpHeader, workDir)
 	w, err := toolargs.OpenOutput(ctx, path, appendHeaders, stdout, stderr)
 	if err != nil {
-		return fmt.Errorf("curl: (23) Failed to create dump-header %q: %w", req.DumpHeader, err)
+		return formatCurlOutputError("create dump-header", req.DumpHeader, err)
 	}
 	for i := range responses {
-		writeStatusAndHeaders(w, &responses[i])
+		if werr := writeStatusAndHeaders(w, &responses[i]); werr != nil {
+			_ = w.Close()
+			return formatCurlOutputError("write dump-header", req.DumpHeader, werr)
+		}
 	}
 	if err := w.Close(); err != nil {
-		return fmt.Errorf("curl: (23) Failed to close dump-header %q: %w", req.DumpHeader, err)
+		return formatCurlOutputError("close dump-header", req.DumpHeader, err)
 	}
 	return nil
 }
 
-func persistResponseCookies(ctx context.Context, c *Command, client *http.Client, req *Request, resp *http.Response, workDir string, stdout, stderr io.Writer) error {
-	if req.CookieJar == "" {
+func persistResponseCookies(ctx context.Context, client *http.Client, req *Request, resp *http.Response, workDir string, stdout, stderr io.Writer) error {
+	if req.CookieJar == "" || resp == nil || resp.Request == nil {
 		return nil
 	}
-	if resp == nil || resp.Request == nil {
-		return nil
+	cookieCtx := ctx
+	cookieCancel := func() {}
+	if req.MaxTime > 0 {
+		cookieCtx, cookieCancel = context.WithTimeout(ctx, req.MaxTime)
 	}
+	defer cookieCancel()
 	targetPath := toolargs.ResolvePath(req.CookieJar, workDir)
-	if err := writeCookieJar(ctx, client.Jar, resp.Request.URL, targetPath, stdout, stderr); err != nil && !req.Silent {
-		c.Logger.Warnf("curl: write cookie jar: %s", err)
+	if err := writeCookieJar(cookieCtx, client.Jar, resp.Request.URL, targetPath, stdout, stderr); err != nil {
+		return formatCurlOutputError("write cookie jar", req.CookieJar, err)
 	}
 	return nil
 }
@@ -1009,10 +1149,15 @@ func dotSegment(raw string) string {
 	return raw
 }
 
-func writeStatusAndHeaders(w io.Writer, resp *http.Response) {
-	fmt.Fprintf(w, "%s %s\r\n", resp.Proto, resp.Status)
-	_ = resp.Header.Write(w)
-	fmt.Fprint(w, "\r\n")
+func writeStatusAndHeaders(w io.Writer, resp *http.Response) error {
+	if _, err := fmt.Fprintf(w, "%s %s\r\n", resp.Proto, resp.Status); err != nil {
+		return err
+	}
+	if err := resp.Header.Write(w); err != nil {
+		return err
+	}
+	_, err := fmt.Fprint(w, "\r\n")
+	return err
 }
 
 func writeVerboseRequest(w io.Writer, req *http.Request) {

@@ -53,122 +53,249 @@ func IsFDAllowed(ctx context.Context, fd int) bool {
 	return exists
 }
 
+type streamPathKind uint8
+
+const (
+	streamPathRegular streamPathKind = iota
+	streamPathStdin
+	streamPathStdout
+	streamPathStderr
+	streamPathFD
+	streamPathFDTraversal
+	streamPathFIFO
+)
+
 func cleanDevicePath(value string) string {
 	if !strings.HasPrefix(value, "/") {
 		return value
 	}
-	return path.Clean(value)
+	cleaned := path.Clean(value)
+	for range 8 {
+		after, ok := stripProcSelfPrefix(cleaned)
+		if !ok || !strings.HasPrefix(after, "root/") {
+			break
+		}
+		cleaned = path.Clean(strings.TrimPrefix(after, "root"))
+	}
+	return cleaned
 }
 
-// ParseFDPath parses /dev/fd/N, /proc/self/fd/N, /proc/thread-self/fd/N, or
-// /proc/<pid>/fd/N (for the current host PID) into a non-negative descriptor
-// number, normalizing redundant slashes and dot segments so obfuscated paths
-// such as /dev/./fd/4 cannot bypass FD allowlist checks.
-func ParseFDPath(value string) (int, bool) {
-	cleaned := cleanDevicePath(value)
-	var rest string
+// stripProcSelfPrefix strips "/proc/(self|thread-self|<pid>)/[task/<tid>/]" from
+// an already-cleaned path and returns the remainder after the trailing slash.
+func stripProcSelfPrefix(cleaned string) (string, bool) {
+	rest, ok := strings.CutPrefix(cleaned, "/proc/")
+	if !ok {
+		return "", false
+	}
+	var after string
 	switch {
-	case strings.HasPrefix(cleaned, "/dev/fd/"):
-		rest = strings.TrimPrefix(cleaned, "/dev/fd/")
-	case strings.HasPrefix(cleaned, "/proc/self/fd/"):
-		rest = strings.TrimPrefix(cleaned, "/proc/self/fd/")
-	case strings.HasPrefix(cleaned, "/proc/thread-self/fd/"):
-		rest = strings.TrimPrefix(cleaned, "/proc/thread-self/fd/")
-	case strings.HasPrefix(cleaned, "/proc/"):
-		pidPrefix := "/proc/" + strconv.Itoa(os.Getpid()) + "/fd/"
-		if !strings.HasPrefix(cleaned, pidPrefix) {
-			return -1, false
-		}
-		rest = strings.TrimPrefix(cleaned, pidPrefix)
+	case strings.HasPrefix(rest, "self/"):
+		after = strings.TrimPrefix(rest, "self/")
+	case strings.HasPrefix(rest, "thread-self/"):
+		after = strings.TrimPrefix(rest, "thread-self/")
 	default:
-		return -1, false
+		pidPrefix := strconv.Itoa(os.Getpid()) + "/"
+		if !strings.HasPrefix(rest, pidPrefix) {
+			return "", false
+		}
+		after = strings.TrimPrefix(rest, pidPrefix)
 	}
-	if rest == "" {
-		return -1, false
+	if taskRest, ok := strings.CutPrefix(after, "task/"); ok {
+		tid, rem, found := strings.Cut(taskRest, "/")
+		if !found || !isASCIIUnsigned(tid) {
+			return "", false
+		}
+		after = rem
 	}
-	for i := 0; i < len(rest); i++ {
-		if rest[i] < '0' || rest[i] > '9' {
-			return -1, false
+	return after, true
+}
+
+func isASCIIUnsigned(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
 		}
 	}
-	n, err := strconv.Atoi(rest)
+	return true
+}
+
+func parseFDPrefix(cleaned string) (fd int, hasSubpath bool, ok bool) {
+	var rest string
+	if strings.HasPrefix(cleaned, "/dev/fd/") {
+		rest = strings.TrimPrefix(cleaned, "/dev/fd/")
+	} else if after, matched := stripProcSelfPrefix(cleaned); matched && strings.HasPrefix(after, "fd/") {
+		rest = strings.TrimPrefix(after, "fd/")
+	} else {
+		return -1, false, false
+	}
+	numStr, _, hasSlash := strings.Cut(rest, "/")
+	if !isASCIIUnsigned(numStr) {
+		return -1, false, false
+	}
+	n, err := strconv.Atoi(numStr)
 	if err != nil || n < 0 {
+		return -1, false, false
+	}
+	return n, hasSlash, true
+}
+
+// ParseFDPath parses /dev/fd/N, /proc/self/fd/N, /proc/thread-self/fd/N,
+// /proc/<pid>/fd/N, /proc/.../task/<tid>/fd/N, or /proc/.../root/... equivalents
+// (for the current host PID) into a non-negative descriptor number, normalizing
+// redundant slashes and dot segments so obfuscated paths cannot bypass FD
+// allowlist checks.
+func ParseFDPath(value string) (int, bool) {
+	n, hasSubpath, ok := parseFDPrefix(cleanDevicePath(value))
+	if !ok || hasSubpath {
 		return -1, false
 	}
 	return n, true
 }
 
+func classifyLexicalStreamPath(value string, allowBareDash bool) (streamPathKind, int) {
+	if allowBareDash && value == "-" {
+		return streamPathStdin, 0
+	}
+	cleaned := cleanDevicePath(value)
+	switch cleaned {
+	case "/dev/stdin":
+		return streamPathStdin, 0
+	case "/dev/stdout":
+		return streamPathStdout, 1
+	case "/dev/stderr":
+		return streamPathStderr, 2
+	}
+	if strings.HasPrefix(cleaned, "/dev/stdin/") || strings.HasPrefix(cleaned, "/dev/stdout/") || strings.HasPrefix(cleaned, "/dev/stderr/") {
+		return streamPathFDTraversal, -1
+	}
+	if fd, hasSubpath, ok := parseFDPrefix(cleaned); ok {
+		if hasSubpath {
+			return streamPathFDTraversal, fd
+		}
+		switch fd {
+		case 0:
+			return streamPathStdin, 0
+		case 1:
+			return streamPathStdout, 1
+		case 2:
+			return streamPathStderr, 2
+		default:
+			return streamPathFD, fd
+		}
+	}
+	return streamPathRegular, -1
+}
+
+func inspectPath(value string, allowBareDash bool) (streamPathKind, int, error) {
+	if value == "" {
+		return streamPathRegular, -1, nil
+	}
+	if kind, fd := classifyLexicalStreamPath(value, allowBareDash); kind != streamPathRegular {
+		return kind, fd, nil
+	}
+	return inspectDiskPath(value)
+}
+
 // IsStdinPath reports whether value names standard input ("-", "/dev/stdin",
 // "/dev/fd/0", or "/proc/self/fd/0").
 func IsStdinPath(value string) bool {
-	if value == "-" || cleanDevicePath(value) == "/dev/stdin" {
-		return true
-	}
-	fd, ok := ParseFDPath(value)
-	return ok && fd == 0
+	kind, _ := classifyLexicalStreamPath(value, true)
+	return kind == streamPathStdin
 }
 
-// IsStdoutPath reports whether value names standard output ("/dev/stdout",
-// "/dev/fd/1", or "/proc/self/fd/1").
+// IsStdoutPath reports whether value resolves (lexically or via symlinks) to
+// standard output ("/dev/stdout", "/dev/fd/1", or "/proc/self/fd/1").
 func IsStdoutPath(value string) bool {
-	if cleanDevicePath(value) == "/dev/stdout" {
-		return true
-	}
-	fd, ok := ParseFDPath(value)
-	return ok && fd == 1
+	kind, _, err := inspectPath(value, false)
+	return err == nil && kind == streamPathStdout
 }
 
 // IsStderrPath reports whether value names standard error ("/dev/stderr",
 // "/dev/fd/2", or "/proc/self/fd/2").
 func IsStderrPath(value string) bool {
-	if cleanDevicePath(value) == "/dev/stderr" {
-		return true
-	}
-	fd, ok := ParseFDPath(value)
-	return ok && fd == 2
+	kind, _ := classifyLexicalStreamPath(value, false)
+	return kind == streamPathStderr
 }
 
-// IsDeviceStreamPath reports whether value names an OS standard-stream or file
-// descriptor device path ("/dev/stdin", "/dev/stdout", "/dev/stderr",
-// "/dev/fd/N", or "/proc/self/fd/N"), excluding bare "-".
-func IsDeviceStreamPath(value string) bool {
-	if value == "-" {
-		return false
-	}
-	return IsStreamListPath(value)
-}
-
-// IsStreamListPath reports whether value names a standard stream or file
-// descriptor path rather than a regular filesystem path.
+// IsStreamListPath reports whether value lexically names a standard stream or
+// file descriptor path rather than a regular filesystem path.
 func IsStreamListPath(value string) bool {
-	if IsStdinPath(value) || IsStdoutPath(value) || IsStderrPath(value) {
-		return true
-	}
-	_, ok := ParseFDPath(value)
-	return ok
+	kind, _ := classifyLexicalStreamPath(value, true)
+	return kind != streamPathRegular
 }
 
-// ValidateNonStreamPath rejects standard-stream and /dev/fd/N paths (including
-// bare "-") for arguments that require a regular filesystem path (such as SDK
-// output files or directory walks). Unforwarded bridge FDs report errUnforwardedFD.
+// IsStreamInputPath reports whether value resolves (lexically, via relative
+// path traversal, or through symlinks) to a standard stream, file descriptor
+// path, or named pipe (FIFO). It also returns true on symlink-loop errors so
+// callers route through OpenInput and surface the error cleanly.
+func IsStreamInputPath(value string, allowBareDash bool) bool {
+	kind, _, err := inspectPath(value, allowBareDash)
+	return err != nil || kind != streamPathRegular
+}
+
+// ValidateNonStreamPath rejects standard-stream, /dev/fd/N, and named pipe
+// paths (including bare "-", relative traversals, and symlinks) for arguments
+// that require a regular filesystem path (such as SDK output files or directory
+// walks). Unforwarded bridge FDs report errUnforwardedFD.
 func ValidateNonStreamPath(ctx context.Context, path string) error {
-	if fd, ok := ParseFDPath(path); ok && fd >= 3 && !IsFDAllowed(ctx, fd) {
-		return &os.PathError{Op: "open", Path: path, Err: errUnforwardedFD}
+	kind, fd, err := inspectPath(path, true)
+	if err != nil {
+		return err
 	}
-	if IsStreamListPath(path) {
+	switch kind {
+	case streamPathRegular:
+		return nil
+	case streamPathFD, streamPathFDTraversal:
+		if fd >= 3 && !IsFDAllowed(ctx, fd) {
+			return &os.PathError{Op: "open", Path: path, Err: errUnforwardedFD}
+		}
+		return &os.PathError{Op: "open", Path: path, Err: errDirectOSStream}
+	default:
 		return &os.PathError{Op: "open", Path: path, Err: errDirectOSStream}
 	}
-	return nil
 }
 
-// ValidateDevicePath rejects OS standard-stream and /dev/fd/N device paths
-// while allowing bare "-" (useful for dual-purpose flags where "-" may be a
-// literal value rather than stdin).
+// ValidateDevicePath rejects OS standard-stream, /dev/fd/N, and named pipe
+// device paths (including relative traversals and symlinks) while allowing
+// bare "-" (useful for dual-purpose flags where "-" may be a literal value).
 func ValidateDevicePath(ctx context.Context, path string) error {
 	if path == "-" {
 		return nil
 	}
 	return ValidateNonStreamPath(ctx, path)
+}
+
+// ValidateOutputPath verifies that path is allowed for toolargs.OpenOutput:
+// empty, "-", stdout/stderr paths, allowed forwarded FDs, regular files, and
+// FIFOs are permitted, while stdin paths and unforwarded FDs (including via
+// relative traversals or symlinks) are rejected.
+func ValidateOutputPath(ctx context.Context, path string) error {
+	if path == "" || path == "-" {
+		return nil
+	}
+	kind, fd, err := inspectPath(path, false)
+	if err != nil {
+		return err
+	}
+	switch kind {
+	case streamPathStdin:
+		return &os.PathError{Op: "open", Path: path, Err: errors.New("cannot write to stdin")}
+	case streamPathFD:
+		if fd >= 3 && !IsFDAllowed(ctx, fd) {
+			return &os.PathError{Op: "open", Path: path, Err: errUnforwardedFD}
+		}
+		return nil
+	case streamPathFDTraversal:
+		if fd >= 3 && !IsFDAllowed(ctx, fd) {
+			return &os.PathError{Op: "open", Path: path, Err: errUnforwardedFD}
+		}
+		return &os.PathError{Op: "open", Path: path, Err: errDirectOSStream}
+	default:
+		return nil
+	}
 }
 
 // ValidateFileFlags verifies that none of the specified flags carry a direct OS
@@ -210,110 +337,170 @@ type readDeadliner interface {
 	SetReadDeadline(t time.Time) error
 }
 
-// OpenInput opens path for reading: stdin paths ("-", "/dev/stdin", "/dev/fd/0",
-// "/proc/self/fd/0") read from stdin with context cancellation, stdout/stderr
-// paths are rejected, forwarded process-substitution FD paths ("/dev/fd/N",
-// "/proc/self/fd/N" with N >= 3) open via context-cancelable non-blocking pipe
-// I/O on Unix after checking the bridge FD allowlist, and all other paths open
-// as regular files. Callers must Close the returned ReadCloser.
-func OpenInput(ctx context.Context, path string, stdin io.Reader) (io.ReadCloser, error) {
-	if IsStdinPath(path) {
-		if stdin == nil {
-			return nil, fmt.Errorf("stdin is unavailable for %q input", path)
+type writeDeadliner interface {
+	SetWriteDeadline(t time.Time) error
+}
+
+type stdinCache struct {
+	mu     sync.Mutex
+	src    io.Reader
+	loaded bool
+	data   []byte
+}
+
+// CacheStdin wraps stdin so repeated OpenInput calls for stdin paths within one
+// command invocation read from the underlying stream at most once while honoring
+// ctx cancellation on the initial read.
+func CacheStdin(stdin io.Reader) io.Reader {
+	if stdin == nil {
+		return nil
+	}
+	if _, ok := stdin.(*stdinCache); ok {
+		return stdin
+	}
+	return &stdinCache{src: stdin}
+}
+
+func (s *stdinCache) Read(p []byte) (int, error) {
+	return s.src.Read(p)
+}
+
+func (s *stdinCache) load(ctx context.Context) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loaded {
+		return s.data, nil
+	}
+	rc := wrapStdinReader(ctx, s.src)
+	data, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		rc := &ctxReadCloser{ctx: ctx, r: stdin}
-		if ctx != nil && ctx.Err() == nil {
-			if _, isCtx := stdin.(contextReader); !isCtx {
-				if rd, ok := stdin.(readDeadliner); ok {
-					var mu sync.Mutex
-					var closed, deadlineSet bool
-					rc.stop = context.AfterFunc(ctx, func() {
-						mu.Lock()
-						if !closed {
-							deadlineSet = true
-							_ = rd.SetReadDeadline(time.Unix(1, 0))
-						}
-						mu.Unlock()
-					})
-					rc.onClose = func() {
-						mu.Lock()
-						closed = true
-						reset := deadlineSet
-						mu.Unlock()
-						if reset {
-							_ = rd.SetReadDeadline(time.Time{})
-						}
+		return nil, err
+	}
+	s.data = data
+	s.loaded = true
+	return s.data, nil
+}
+
+func wrapStdinReader(ctx context.Context, stdin io.Reader) *ctxReadCloser {
+	rc := &ctxReadCloser{ctx: ctx, r: stdin}
+	if ctx != nil && ctx.Err() == nil {
+		if _, isCtx := stdin.(contextReader); !isCtx {
+			if rd, ok := stdin.(readDeadliner); ok {
+				var mu sync.Mutex
+				var closed, deadlineSet bool
+				rc.stop = context.AfterFunc(ctx, func() {
+					mu.Lock()
+					if !closed {
+						deadlineSet = true
+						_ = rd.SetReadDeadline(time.Unix(1, 0))
+					}
+					mu.Unlock()
+				})
+				rc.onClose = func() {
+					mu.Lock()
+					closed = true
+					reset := deadlineSet
+					mu.Unlock()
+					if reset {
+						_ = rd.SetReadDeadline(time.Time{})
 					}
 				}
 			}
 		}
-		return rc, nil
 	}
-	if IsStdoutPath(path) || IsStderrPath(path) {
-		return nil, &os.PathError{Op: "open", Path: path, Err: errors.New("cannot read from output stream")}
-	}
-	if fd, ok := ParseFDPath(path); ok {
-		if !IsFDAllowed(ctx, fd) {
-			return nil, &os.PathError{Op: "open", Path: path, Err: errUnforwardedFD}
-		}
-		f, isPipe, err := openInputFD(fd, path)
-		if err != nil {
-			return nil, err
-		}
-		var stop func() bool
-		if ctx != nil && isPipe {
-			stop = context.AfterFunc(ctx, func() { _ = f.Close() })
-		}
-		return &ctxReadCloser{ctx: ctx, r: f, closer: f, stop: stop}, nil
-	}
-	f, err := os.Open(path)
+	return rc
+}
+
+// OpenInput opens path for reading: stdin paths ("-", "/dev/stdin", "/dev/fd/0",
+// "/proc/self/fd/0", or symlinks to them) read from stdin with context
+// cancellation, stdout/stderr paths are rejected, forwarded process-substitution
+// FD paths ("/dev/fd/N", "/proc/.../fd/N" with N >= 3) open via context-cancelable
+// non-blocking pipe I/O on Unix after checking the bridge FD allowlist, named
+// pipes (FIFOs) open non-blocking with cancelable writer wait, and regular paths
+// open as files. Callers must Close the returned ReadCloser.
+func OpenInput(ctx context.Context, path string, stdin io.Reader) (io.ReadCloser, error) {
+	kind, fd, err := inspectPath(path, true)
 	if err != nil {
 		return nil, err
 	}
-	return &ctxReadCloser{ctx: ctx, r: f, closer: f}, nil
+	switch kind {
+	case streamPathStdin:
+		if stdin == nil {
+			return nil, fmt.Errorf("stdin is unavailable for %q input", path)
+		}
+		if sc, ok := stdin.(*stdinCache); ok {
+			data, err := sc.load(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return &ctxReadCloser{ctx: ctx, r: bytes.NewReader(data)}, nil
+		}
+		return wrapStdinReader(ctx, stdin), nil
+	case streamPathStdout, streamPathStderr:
+		return nil, &os.PathError{Op: "open", Path: path, Err: errors.New("cannot read from output stream")}
+	case streamPathFD:
+		if !IsFDAllowed(ctx, fd) {
+			return nil, &os.PathError{Op: "open", Path: path, Err: errUnforwardedFD}
+		}
+		return openInputFD(ctx, fd, path)
+	case streamPathFDTraversal:
+		if fd >= 3 && !IsFDAllowed(ctx, fd) {
+			return nil, &os.PathError{Op: "open", Path: path, Err: errUnforwardedFD}
+		}
+		return nil, &os.PathError{Op: "open", Path: path, Err: errDirectOSStream}
+	default:
+		return openDiskInput(ctx, path)
+	}
 }
 
-// OpenOutput opens path for writing: "-" and stdout/stderr paths route to the
-// execution's stdout/stderr writers (without closing them), stdin paths are
-// rejected, forwarded write-end process-substitution FD paths (>(cmd)) open
-// write-only with non-blocking context cancellation on Unix after checking the
-// bridge FD allowlist, and regular paths return an *os.File opened with
+// OpenOutput opens path for writing: "-" and stdout/stderr paths (including
+// symlinks) route to the execution's stdout/stderr writers (without closing
+// them), stdin paths are rejected, forwarded write-end process-substitution FD
+// paths (>(cmd)) open write-only with non-blocking context cancellation on Unix
+// after checking the bridge FD allowlist, named pipes (FIFOs) open non-blocking
+// with cancelable reader wait, and regular paths return an *os.File opened with
 // O_WRONLY|O_CREATE.
 func OpenOutput(ctx context.Context, path string, appendMode bool, stdout, stderr io.Writer) (io.WriteCloser, error) {
-	if path == "-" || IsStdoutPath(path) {
+	if path == "-" {
 		if stdout == nil {
 			return nil, fmt.Errorf("stdout is unavailable for %q output", path)
 		}
 		return nopWriteCloser{w: stdout}, nil
 	}
-	if IsStderrPath(path) {
+	kind, fd, err := inspectPath(path, false)
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case streamPathStdout:
+		if stdout == nil {
+			return nil, fmt.Errorf("stdout is unavailable for %q output", path)
+		}
+		return nopWriteCloser{w: stdout}, nil
+	case streamPathStderr:
 		if stderr == nil {
 			return nil, fmt.Errorf("stderr is unavailable for %q output", path)
 		}
 		return nopWriteCloser{w: stderr}, nil
-	}
-	if IsStdinPath(path) {
+	case streamPathStdin:
 		return nil, &os.PathError{Op: "open", Path: path, Err: errors.New("cannot write to stdin")}
-	}
-	if fd, ok := ParseFDPath(path); ok {
+	case streamPathFD:
 		if !IsFDAllowed(ctx, fd) {
 			return nil, &os.PathError{Op: "open", Path: path, Err: errUnforwardedFD}
 		}
-		f, isPipe, err := openOutputFD(fd, path)
-		if err != nil {
-			return nil, err
+		return openOutputFD(ctx, fd, path)
+	case streamPathFDTraversal:
+		if fd >= 3 && !IsFDAllowed(ctx, fd) {
+			return nil, &os.PathError{Op: "open", Path: path, Err: errUnforwardedFD}
 		}
-		var stop func() bool
-		if ctx != nil && isPipe {
-			stop = context.AfterFunc(ctx, func() { _ = f.Close() })
-		}
-		return &ctxWriteCloser{ctx: ctx, w: f, closer: f, stop: stop}, nil
+		return nil, &os.PathError{Op: "open", Path: path, Err: errDirectOSStream}
+	default:
+		return openDiskOutput(ctx, path, appendMode)
 	}
-	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	if appendMode {
-		flags = os.O_WRONLY | os.O_CREATE | os.O_APPEND
-	}
-	return os.OpenFile(path, flags, 0o666)
 }
 
 // MaterializeInputFile reads path (regular file, stdin, or forwarded FD) via
@@ -377,56 +564,6 @@ func ReadTargetLines(ctx context.Context, path string, stdin io.Reader) ([]strin
 	return lines, err
 }
 
-// ExtractStreamListFlags strips occurrences of listFlags whose value is a stream
-// path ("-", "/dev/stdin", "/dev/fd/N", "/proc/self/fd/N"), reads their target
-// lines with ReadTargetLines (deduplicating repeated stdin reads), and returns
-// the remaining args alongside the extracted lines. It stops at "--" and skips
-// values of other flags listed in valueFlags.
-func ExtractStreamListFlags(ctx context.Context, args []string, listFlags, valueFlags map[string]bool, stdin io.Reader) ([]string, []string, bool, error) {
-	var lines []string
-	var readStdinOnce bool
-	var consumed bool
-	out := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			out = append(out, args[i:]...)
-			break
-		}
-		var val string
-		var matched bool
-		if key, v, ok := strings.Cut(arg, "="); ok && listFlags[key] && IsStreamListPath(v) {
-			val = v
-			matched = true
-		} else if listFlags[arg] && i+1 < len(args) && IsStreamListPath(args[i+1]) {
-			val = args[i+1]
-			matched = true
-			i++
-		}
-		if !matched {
-			out = append(out, arg)
-			if valueFlags[arg] && i+1 < len(args) {
-				i++
-				out = append(out, args[i])
-			}
-			continue
-		}
-		consumed = true
-		if IsStdinPath(val) {
-			if readStdinOnce {
-				continue
-			}
-			readStdinOnce = true
-		}
-		got, err := ReadTargetLines(ctx, val, stdin)
-		if err != nil {
-			return nil, nil, true, err
-		}
-		lines = append(lines, got...)
-	}
-	return out, lines, consumed, nil
-}
-
 // StreamFlagMode controls how MaterializeStreamFlags serializes stream input
 // into a temporary file for SDK runners that only accept filesystem paths.
 type StreamFlagMode uint8
@@ -447,9 +584,6 @@ type StreamFlagSpec struct {
 	// (Target == false, such as credential lists or dicts) materialize an empty
 	// temp file so downstream SDKs never fall back to built-in defaults.
 	Target bool
-	// DeviceOnly restricts interception to device paths (/dev/stdin, /dev/fd/N,
-	// /proc/self/fd/N, etc.), leaving bare "-" literal.
-	DeviceOnly bool
 	// Suffix appends an optional file extension to the temporary file name
 	// (e.g. ".yaml" for format-by-extension config loaders).
 	Suffix string
@@ -471,10 +605,11 @@ func (m *MaterializedStreams) AllTargetsEmpty() bool {
 }
 
 // MaterializeStreamFlags replaces occurrences of flags whose value is a stream
-// path ("-", "/dev/stdin", "/dev/fd/N", "/proc/self/fd/N") in-place with temporary
-// files so SDKs requiring regular files receive context-cancelable, allowlist-checked
-// stream input while preserving exact flag ordering. It stops at "--" and skips
-// values of other flags listed in valueFlags.
+// path ("-", "/dev/stdin", "/dev/fd/N", "/proc/self/fd/N", symlinks to them, or
+// named pipes) in-place with temporary files so SDKs requiring regular files
+// receive context-cancelable, allowlist-checked stream input while preserving
+// exact flag ordering. It stops at "--" and skips values of other flags listed
+// in valueFlags.
 func MaterializeStreamFlags(ctx context.Context, args []string, flags map[string]StreamFlagSpec, valueFlags map[string]bool, stdin io.Reader) (*MaterializedStreams, error) {
 	var tmpFiles []string
 	cleanup := func() {
@@ -482,25 +617,7 @@ func MaterializeStreamFlags(ctx context.Context, args []string, flags map[string
 			_ = os.Remove(p)
 		}
 	}
-	var stdinLoaded bool
-	var stdinBytes []byte
-	readStdin := func(path string) ([]byte, error) {
-		if !stdinLoaded {
-			data, err := ReadInputBytes(ctx, path, stdin)
-			if err != nil {
-				return nil, err
-			}
-			stdinBytes = data
-			stdinLoaded = true
-		}
-		return stdinBytes, nil
-	}
-	matchesStream := func(spec StreamFlagSpec, val string) bool {
-		if spec.DeviceOnly {
-			return IsDeviceStreamPath(val)
-		}
-		return IsStreamListPath(val)
-	}
+	stdin = CacheStdin(stdin)
 
 	out := make([]string, 0, len(args))
 	count := 0
@@ -516,10 +633,10 @@ func MaterializeStreamFlags(ctx context.Context, args []string, flags map[string
 		var spec StreamFlagSpec
 		var inlineEq, matched bool
 		if key, v, ok := strings.Cut(arg, "="); ok {
-			if s, exists := flags[key]; exists && matchesStream(s, v) {
+			if s, exists := flags[key]; exists && IsStreamInputPath(v, true) {
 				flagName, val, spec, inlineEq, matched = key, v, s, true, true
 			}
-		} else if s, exists := flags[arg]; exists && i+1 < len(args) && matchesStream(s, args[i+1]) {
+		} else if s, exists := flags[arg]; exists && i+1 < len(args) && IsStreamInputPath(args[i+1], true) {
 			flagName, val, spec, matched = arg, args[i+1], s, true
 			i++
 		}
@@ -539,18 +656,7 @@ func MaterializeStreamFlags(ctx context.Context, args []string, flags map[string
 		var content []byte
 		var isEmpty bool
 		if spec.Mode == StreamFlagLines {
-			var lines []string
-			var err error
-			if IsStdinPath(val) {
-				raw, rerr := readStdin(val)
-				if rerr != nil {
-					cleanup()
-					return nil, rerr
-				}
-				lines, err = scanTargetLines(bytes.NewReader(raw))
-			} else {
-				lines, err = ReadTargetLines(ctx, val, stdin)
-			}
+			lines, err := ReadTargetLines(ctx, val, stdin)
 			if err != nil {
 				cleanup()
 				return nil, err
@@ -561,22 +667,13 @@ func MaterializeStreamFlags(ctx context.Context, args []string, flags map[string
 				content = []byte(strings.Join(lines, "\n") + "\n")
 			}
 		} else {
-			var raw []byte
-			var err error
-			if IsStdinPath(val) {
-				raw, err = readStdin(val)
-			} else {
-				raw, err = ReadInputBytes(ctx, val, stdin)
-			}
+			raw, err := ReadInputBytes(ctx, val, stdin)
 			if err != nil {
 				cleanup()
 				return nil, err
 			}
-			if len(bytes.TrimSpace(raw)) == 0 {
-				isEmpty = true
-			} else {
-				content = raw
-			}
+			content = raw
+			isEmpty = len(bytes.TrimSpace(raw)) == 0
 		}
 
 		if isEmpty && spec.Target {
@@ -685,6 +782,13 @@ func (c *ctxWriteCloser) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func (c *ctxWriteCloser) SetWriteDeadline(t time.Time) error {
+	if wd, ok := c.w.(writeDeadliner); ok {
+		return wd.SetWriteDeadline(t)
+	}
+	return nil
+}
+
 func (c *ctxWriteCloser) Close() error {
 	if c.stop != nil {
 		c.stop()
@@ -700,7 +804,13 @@ type nopWriteCloser struct {
 }
 
 func (n nopWriteCloser) Write(p []byte) (int, error) { return n.w.Write(p) }
-func (nopWriteCloser) Close() error                  { return nil }
+func (n nopWriteCloser) SetWriteDeadline(t time.Time) error {
+	if wd, ok := n.w.(writeDeadliner); ok {
+		return wd.SetWriteDeadline(t)
+	}
+	return nil
+}
+func (nopWriteCloser) Close() error { return nil }
 
 func scanTargetLines(r io.Reader) ([]string, error) {
 	var lines []string

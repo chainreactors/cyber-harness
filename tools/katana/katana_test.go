@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -511,4 +512,82 @@ func TestKatanaBareStreamListHelpFDGuardAndConcurrentParse(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestKatanaPositionalArgsSymlinkFDGuardAndOutputFile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprint(w, `<html><body><a href="/found">ok</a></body></html>`)
+	}))
+	defer srv.Close()
+
+	cmd := New()
+	dir := t.TempDir()
+
+	// 1. Unexpected positional arguments must be rejected instead of silently ignored.
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-u", srv.URL, "stray-positional", "-proxy", "http://127.0.0.1:1"},
+		Dir:    dir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err == nil || !strings.Contains(err.Error(), "unexpected positional") {
+		t.Fatalf("katana with positional arg err = %v, want unexpected positional error", err)
+	}
+
+	// 2. -o writes results to the resolved output file under execution.Dir.
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-u", srv.URL, "-d", "1", "-o", "nested/results.txt"},
+		Dir:    dir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("katana -o failed: %v\n%s", err, out.String())
+	}
+	written, err := os.ReadFile(filepath.Join(dir, "nested", "results.txt"))
+	if err != nil {
+		t.Fatalf("katana -o file not written: %v", err)
+	}
+	if !strings.Contains(string(written), srv.URL) {
+		t.Fatalf("katana -o file missing URL %s: %q", srv.URL, string(written))
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// 3. Relative traversal and symlinks pointing to unforwarded /dev/fd/N are rejected
+	// across -u, -fc, and -o under WithAllowedFDs.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
+	fdLink := filepath.Join(dir, "fd-link")
+	if err := os.Symlink(fdPath, fdLink); err != nil {
+		t.Fatal(err)
+	}
+	relFD, err := filepath.Rel(dir, fdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, badArgs := range [][]string{
+		{"-u", "fd-link"},
+		{"-u", relFD},
+		{"-u", srv.URL, "-fc", "fd-link"},
+		{"-u", srv.URL, "-fc", relFD},
+		{"-u", srv.URL, "-o", "fd-link"},
+		{"-u", srv.URL, "-o", relFD},
+	} {
+		out.Reset()
+		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: dir, Stdout: &out, Stderr: &out}); err == nil {
+			t.Fatalf("katana %v succeeded under WithAllowedFDs guard", badArgs)
+		}
+	}
 }

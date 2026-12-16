@@ -12,13 +12,74 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/chainreactors/cyber/tools/toolargs"
+	"golang.org/x/sys/unix"
 )
 
 func shimFileName(name string) string { return name }
+
+func isBrokenPipeErr(err error) bool {
+	return errors.Is(err, syscall.EPIPE)
+}
+
+// watchStdoutPipeClose monitors FD 1 when it is a write-only pipe (e.g. bash
+// process substitution <(cmd) or a shell pipeline) and invokes onClose once if
+// the downstream reader closes the pipe before the host command writes again.
+func watchStdoutPipeClose(onClose func()) func() {
+	const stdoutFD = 1
+	var st syscall.Stat_t
+	if err := syscall.Fstat(stdoutFD, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFIFO {
+		return func() {}
+	}
+	flags, err := unix.FcntlInt(uintptr(stdoutFD), unix.F_GETFL, 0)
+	if err != nil || flags&unix.O_ACCMODE != unix.O_WRONLY {
+		return func() {}
+	}
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer wakeR.Close()
+		fds := []unix.PollFd{
+			{Fd: int32(stdoutFD), Events: stdoutPipeClosePollEvents},
+			{Fd: int32(wakeR.Fd()), Events: unix.POLLIN},
+		}
+		for {
+			fds[0].Revents = 0
+			fds[1].Revents = 0
+			_, perr := unix.Poll(fds, -1)
+			if errors.Is(perr, syscall.EINTR) {
+				continue
+			}
+			if perr != nil || fds[1].Revents != 0 {
+				return
+			}
+			if fds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+				if onClose != nil {
+					onClose()
+				}
+				return
+			}
+			if fds[0].Revents != 0 {
+				return
+			}
+		}
+	}()
+	var stopOnce sync.Once
+	return func() {
+		stopOnce.Do(func() {
+			_ = wakeW.Close()
+			<-done
+		})
+	}
+}
 
 func listenBridge() (net.Listener, string, func(), error) {
 	sockDir := bridgeSocketDir()
@@ -173,6 +234,20 @@ func isValidFDPathPrefix(prefix string) bool {
 	// CLI flag forms: --list=/dev/fd/63, -l=/dev/fd/63, -d@/dev/fd/63
 	if strings.HasPrefix(prefix, "-") && (strings.HasSuffix(prefix, "=") || strings.HasSuffix(prefix, "@")) {
 		return len(prefix) > 2
+	}
+	// Attached single-dash short flag(s): -l/dev/fd/63, -b/dev/fd/63, -sLo/dev/fd/63
+	if len(prefix) >= 2 && prefix[0] == '-' && prefix[1] != '-' {
+		validShort := true
+		for i := 1; i < len(prefix); i++ {
+			c := prefix[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+				validShort = false
+				break
+			}
+		}
+		if validShort {
+			return true
+		}
 	}
 	// Curl multipart/data forms: field=@/dev/fd/63, field=</dev/fd/63, field@/dev/fd/63
 	if strings.HasSuffix(prefix, "=@") || strings.HasSuffix(prefix, "=<") {
@@ -439,15 +514,16 @@ func isShimInvocation(binDir string) (string, bool) {
 		if !sameFilePath(shimPath, exe) {
 			return "", false
 		}
-		// When the host binary itself shares the command's basename (e.g. a
-		// binary named "scan" registering command "scan" on Linux where
-		// /proc/self/exe resolves symlinks), consult PATH to verify this bare
-		// invocation actually resolved through binDir rather than bypassing it.
-		if filepath.Base(exe) == name {
-			resolved, err := exec.LookPath(arg0)
-			if err != nil || !sameFilePath(filepath.Dir(resolved), binDir) {
-				return "", false
-			}
+		// On Linux /proc/self/exe resolves symlinks to the target binary, so bare
+		// argv[0] cannot distinguish a shim link inside binDir from another PATH
+		// symlink pointing to the same executable. Always verify PATH resolves
+		// arg0 through binDir.
+		resolved, err := exec.LookPath(arg0)
+		if err != nil && !errors.Is(err, exec.ErrDot) {
+			return "", false
+		}
+		if !sameFilePath(filepath.Dir(resolved), binDir) {
+			return "", false
 		}
 	}
 	return name, true

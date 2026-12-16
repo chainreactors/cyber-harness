@@ -198,7 +198,8 @@ func (r *pipeDrainReader) drainAfterExit() error {
 		return nil
 	default:
 	}
-	deadline := time.Now().Add(orphanPumpHardBudget)
+	var readBlocked time.Duration
+	lastTick := time.Now()
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -206,18 +207,18 @@ func (r *pipeDrainReader) drainAfterExit() error {
 		case <-r.eof:
 			return nil
 		case now := <-ticker.C:
+			dt := now.Sub(lastTick)
+			lastTick = now
 			state := r.readState.Load()
 			if state < 0 {
 				return nil
 			}
 			if state > 0 {
+				readBlocked += dt
 				idleSince := max(state, r.exitTime.Load())
-				if now.Sub(time.Unix(0, idleSince)) >= orphanPumpIdleGrace {
+				if now.Sub(time.Unix(0, idleSince)) >= orphanPumpIdleGrace || readBlocked >= orphanPumpHardBudget {
 					return r.closeNow()
 				}
-			}
-			if now.After(deadline) {
-				return r.closeNow()
 			}
 		}
 	}
@@ -415,7 +416,7 @@ func (t *BashTool) nativeShellAttachment(parentCtx context.Context, command stri
 					drainWG.Wait()
 					<-pumpDone
 				}
-				if abandoned && runCtx.Err() == nil {
+				if abandoned && waitErr == nil && runCtx.Err() == nil {
 					code := 125
 					return proc.Result{Err: fmt.Errorf("exit status %d", code), Exited: true, ExitCode: code, Status: &code}
 				}
@@ -467,25 +468,34 @@ func extractSimpleCommand(command string, shell ShellInfo, allowSimpleVars bool)
 	escaped := false
 	hasToken := false
 	tokenHasVar := false
+	tokenQuoted := false
 	firstTokenHasVar := false
+	firstTokenQuoted := false
 	seenCommandEnd := false
-
-	flushToken := func() {
-		if !hasToken {
-			return
-		}
-		if len(tokens) == 0 && tokenHasVar {
-			firstTokenHasVar = true
-		}
-		tokens = append(tokens, current.String())
-		current.Reset()
-		hasToken = false
-		tokenHasVar = false
-	}
 
 	isCmd := shell.Kind == "cmd"
 	isPS := shell.Kind == "pwsh" || shell.Kind == "powershell"
 	isPOSIX := !isCmd && !isPS
+
+	flushToken := func() bool {
+		if !hasToken {
+			return true
+		}
+		tok := current.String()
+		if isPS && !tokenQuoted && (tok == "--" || tok == "--%") {
+			return false
+		}
+		if len(tokens) == 0 {
+			firstTokenHasVar = tokenHasVar
+			firstTokenQuoted = tokenQuoted
+		}
+		tokens = append(tokens, tok)
+		current.Reset()
+		hasToken = false
+		tokenHasVar = false
+		tokenQuoted = false
+		return true
+	}
 
 	runes := []rune(command)
 	for i := 0; i < len(runes); i++ {
@@ -515,6 +525,9 @@ func extractSimpleCommand(command string, shell ShellInfo, allowSimpleVars bool)
 			}
 			if isCmd && quote == '"' {
 				if r == '"' {
+					if i+1 < len(runes) && runes[i+1] == '"' {
+						return nil, false
+					}
 					quote = 0
 					continue
 				}
@@ -547,6 +560,11 @@ func extractSimpleCommand(command string, shell ShellInfo, allowSimpleVars bool)
 					continue
 				}
 				if isPSDoubleQuote(r) {
+					if i+1 < len(runes) && isPSDoubleQuote(runes[i+1]) {
+						current.WriteRune('"')
+						i++
+						continue
+					}
 					quote = 0
 					continue
 				}
@@ -612,19 +630,24 @@ func extractSimpleCommand(command string, shell ShellInfo, allowSimpleVars bool)
 			}
 			current.WriteRune(r)
 			hasToken = true
+			tokenQuoted = true
 			escaped = false
 			continue
 		}
 
 		if r == '\n' || r == '\r' {
-			flushToken()
+			if !flushToken() {
+				return nil, false
+			}
 			if len(tokens) > 0 {
 				seenCommandEnd = true
 			}
 			continue
 		}
 		if r == ' ' || r == '\t' {
-			flushToken()
+			if !flushToken() {
+				return nil, false
+			}
 			continue
 		}
 		if !isCmd && r == '#' && !hasToken {
@@ -645,6 +668,7 @@ func extractSimpleCommand(command string, shell ShellInfo, allowSimpleVars bool)
 			if r == '"' {
 				quote = r
 				hasToken = true
+				tokenQuoted = true
 				continue
 			}
 			if strings.ContainsRune("|&;<>()^*?", r) {
@@ -665,9 +689,13 @@ func extractSimpleCommand(command string, shell ShellInfo, allowSimpleVars bool)
 			if isPSSingleQuote(r) || isPSDoubleQuote(r) {
 				quote = r
 				hasToken = true
+				tokenQuoted = true
 				continue
 			}
-			if strings.ContainsRune("|&;<>()`*?[]{}!@", r) {
+			if strings.ContainsRune("|&;<>()`*?[]{}!@,", r) {
+				return nil, false
+			}
+			if r == ':' && !tokenQuoted && strings.HasPrefix(current.String(), "-") {
 				return nil, false
 			}
 			if r == '$' && i+1 < len(runes) && !strings.ContainsRune(" \t\r\n", runes[i+1]) {
@@ -700,6 +728,7 @@ func extractSimpleCommand(command string, shell ShellInfo, allowSimpleVars bool)
 		if r == '\'' || r == '"' {
 			quote = r
 			hasToken = true
+			tokenQuoted = true
 			continue
 		}
 		if strings.ContainsRune("|&;<>()`*?[]{}!", r) {
@@ -739,8 +768,13 @@ func extractSimpleCommand(command string, shell ShellInfo, allowSimpleVars bool)
 	if quote != 0 {
 		return nil, false
 	}
-	flushToken()
+	if !flushToken() {
+		return nil, false
+	}
 	if len(tokens) == 0 || tokens[0] == "" || firstTokenHasVar || strings.Contains(tokens[0], "=") {
+		return nil, false
+	}
+	if isCmd && !firstTokenQuoted && strings.HasPrefix(tokens[0], "@") {
 		return nil, false
 	}
 	return tokens, true
@@ -762,14 +796,19 @@ func scanBracedVar(runes []rune, start int) (int, bool) {
 }
 
 var posixShellBuiltins = map[string]struct{}{
-	".": {}, ":": {}, "[": {}, "alias": {}, "bg": {}, "break": {}, "builtin": {},
-	"cd": {}, "command": {}, "continue": {}, "declare": {}, "dirs": {}, "disown": {},
-	"enable": {}, "eval": {}, "exec": {}, "exit": {}, "export": {}, "fc": {}, "fg": {},
-	"getopts": {}, "hash": {}, "help": {}, "history": {}, "jobs": {}, "let": {},
-	"local": {}, "logout": {}, "mapfile": {}, "popd": {}, "pushd": {}, "read": {},
-	"readarray": {}, "readonly": {}, "return": {}, "set": {}, "shift": {}, "shopt": {},
-	"source": {}, "suspend": {}, "times": {}, "trap": {}, "type": {}, "typeset": {},
-	"ulimit": {}, "umask": {}, "unalias": {}, "unset": {}, "wait": {},
+	"!": {}, ".": {}, ":": {}, "[": {}, "[[": {}, "]]": {}, "{": {}, "}": {},
+	"alias": {}, "bg": {}, "break": {}, "builtin": {}, "case": {}, "cd": {},
+	"command": {}, "continue": {}, "coproc": {}, "declare": {}, "dirs": {},
+	"disown": {}, "do": {}, "done": {}, "elif": {}, "else": {}, "enable": {},
+	"esac": {}, "eval": {}, "exec": {}, "exit": {}, "export": {}, "fc": {},
+	"fg": {}, "fi": {}, "for": {}, "function": {}, "getopts": {}, "hash": {},
+	"help": {}, "history": {}, "if": {}, "in": {}, "jobs": {}, "let": {},
+	"local": {}, "logout": {}, "mapfile": {}, "popd": {}, "pushd": {},
+	"read": {}, "readarray": {}, "readonly": {}, "return": {}, "select": {},
+	"set": {}, "shift": {}, "shopt": {}, "source": {}, "suspend": {},
+	"then": {}, "time": {}, "times": {}, "trap": {}, "type": {}, "typeset": {},
+	"ulimit": {}, "umask": {}, "unalias": {}, "unset": {}, "until": {},
+	"wait": {}, "while": {},
 }
 
 var cmdShellBuiltins = map[string]struct{}{
@@ -957,7 +996,7 @@ func escapeLegacyPS5NativeArg(arg string) string {
 }
 
 func isSafeUnquotedCmd(arg string) bool {
-	if arg == "" {
+	if arg == "" || arg[0] == '@' {
 		return false
 	}
 	for i := 0; i < len(arg); i++ {
@@ -971,17 +1010,13 @@ func isSafeUnquotedCmd(arg string) bool {
 	return true
 }
 
-// quoteCmdArg quotes arg for cmd.exe /C followed by Windows CommandLineToArgvW.
+// quoteCmdArgMode quotes arg for cmd.exe /C followed by Windows CommandLineToArgvW.
 // Raw CR/LF cannot survive a cmd.exe command line and would inject new commands,
 // so they are neutralized to spaces. Literal '"' is emitted outside cmd quotes
 // as \^" and literal '%' is emitted outside cmd quotes as ^% (or as %% inside
 // quotes when batchMode targets a .cmd batch script, where ^% does not inhibit
 // %VAR% expansion). Pending backslashes before opening a new quoted segment are
 // emitted AFTER the opening '"' so they can never escape it for CommandLineToArgvW.
-func quoteCmdArg(arg string) string {
-	return quoteCmdArgMode(arg, false)
-}
-
 func quoteCmdArgMode(arg string, batchMode bool) string {
 	if strings.ContainsAny(arg, "\r\n") {
 		arg = strings.ReplaceAll(arg, "\r\n", " ")

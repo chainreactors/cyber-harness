@@ -9,12 +9,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
 )
 
+var errFDPassingUnsupported = errors.New("fd passing requires unix domain socket")
+
 func shimFileName(name string) string { return name + ".exe" }
+
+func isBrokenPipeErr(err error) bool {
+	return errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, windows.ERROR_BROKEN_PIPE) ||
+		errors.Is(err, windows.ERROR_NO_DATA)
+}
+
+func watchStdoutPipeClose(func()) func() { return func() {} }
 
 func listenBridge() (net.Listener, string, func(), error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -30,10 +41,17 @@ func dialBridge(addr string) (net.Conn, error) {
 
 func supportsFDPassing(net.Conn) bool                             { return false }
 func collectShimFDs([]string) ([]int, []fdPatch)                  { return nil, nil }
-func sendShimFDs(net.Conn, []int) error                           { return nil }
-func recvShimFDs(net.Conn, int) ([]int, error)                    { return nil, nil }
+func sendShimFDs(net.Conn, []int) error                           { return errFDPassingUnsupported }
+func recvShimFDs(net.Conn, int) ([]int, error)                    { return nil, errFDPassingUnsupported }
 func applyFDPatches(args []string, _ []fdPatch, _ []int) []string { return args }
 func closeFDs([]int)                                              {}
+
+func userCacheOrTemp() string {
+	if dir, err := os.UserCacheDir(); err == nil && dir != "" {
+		return dir
+	}
+	return os.TempDir()
+}
 
 func persistentShimBase(workDir, exePath string) string {
 	if isEphemeralTestBinary(exePath) {
@@ -70,12 +88,12 @@ func sameVolume(a, b string) bool {
 
 func linkShim(exePath, dir, name string) error {
 	target := filepath.Join(dir, name+".exe")
-	if sameHardlink(exePath, target) {
+	if sameFilePath(exePath, target) {
 		return nil
 	}
 	if err := os.Link(exePath, target); err == nil {
 		return nil
-	} else if errors.Is(err, os.ErrExist) && sameHardlink(exePath, target) {
+	} else if errors.Is(err, os.ErrExist) && sameFilePath(exePath, target) {
 		return nil
 	}
 	// Replace stale link atomically via temp hardlink + MoveFileEx.
@@ -85,7 +103,7 @@ func linkShim(exePath, dir, name string) error {
 			return nil
 		}
 		_ = os.Remove(tmp)
-		if sameHardlink(exePath, target) {
+		if sameFilePath(exePath, target) {
 			return nil
 		}
 	}
@@ -94,7 +112,7 @@ func linkShim(exePath, dir, name string) error {
 			return nil
 		}
 		_ = os.Remove(tmp)
-		if sameHardlink(exePath, target) {
+		if sameFilePath(exePath, target) {
 			return nil
 		}
 	}
@@ -115,18 +133,6 @@ func moveReplaceWindows(src, dst string) error {
 		return err
 	}
 	return windows.MoveFileEx(srcPtr, dstPtr, windows.MOVEFILE_REPLACE_EXISTING)
-}
-
-func sameHardlink(src, dst string) bool {
-	si, err := os.Stat(src)
-	if err != nil {
-		return false
-	}
-	di, err := os.Stat(dst)
-	if err != nil {
-		return false
-	}
-	return os.SameFile(si, di)
 }
 
 func pruneShimDirs(base, keepKey string) {

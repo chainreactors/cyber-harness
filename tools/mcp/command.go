@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/chainreactors/cyber/core/operation"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/tools/toolargs"
 )
@@ -85,10 +84,7 @@ func (c *Catalog) run(ctx context.Context, execution *coretool.Execution, usage 
 	}
 	var arguments json.RawMessage
 	if len(args) > 1 && (args[1] == "--json" || args[1] == "--file") {
-		dir := execution.Dir
-		if dir == "" {
-			dir = operation.WorkDirFromContext(ctx, "")
-		}
+		dir := toolargs.ExecutionDir(ctx, execution.Dir, "")
 		arguments, err = rawArguments(ctx, args[1:], dir, execution.Stdin)
 	} else {
 		arguments, err = namedArguments(d.InputSchema, args[1:])

@@ -247,13 +247,53 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 
 	// Write collected results. An input that failed is reported after the
 	// results it did produce, so a partly readable crawl still yields them.
-	for _, line := range collector.lines() {
+	lines := collector.lines()
+	for _, line := range lines {
 		fmt.Fprint(execution.Stdout, string(line)+"\n")
+	}
+	if options.OutputFile != "" && options.OutputFile != "-" && !toolargs.IsStdoutPath(options.OutputFile) {
+		if err := writeKatanaOutputFile(ctx, options.OutputFile, lines, execution.Stdout, execution.Stderr); err != nil {
+			return nil, fmt.Errorf("katana: %w", err)
+		}
 	}
 	if len(failed) > 0 {
 		return nil, fmt.Errorf("katana: %w", errors.Join(failed...))
 	}
 	return nil, nil
+}
+
+func writeKatanaOutputFile(ctx context.Context, path string, lines [][]byte, stdout, stderr io.Writer) error {
+	if !toolargs.IsStreamInputPath(path, true) {
+		clean := filepath.Clean(path)
+		if dir := filepath.Dir(clean); dir != "." && dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return fmt.Errorf("create output directory: %w", err)
+			}
+		}
+	}
+	w, err := toolargs.OpenOutput(ctx, path, false, stdout, stderr)
+	if err != nil {
+		return fmt.Errorf("open output %q: %w", path, err)
+	}
+	var werr error
+	for _, line := range lines {
+		if _, err := w.Write(line); err != nil {
+			werr = err
+			break
+		}
+		if _, err := w.Write([]byte{'\n'}); err != nil {
+			werr = err
+			break
+		}
+	}
+	cerr := w.Close()
+	if werr != nil {
+		return fmt.Errorf("write output %q: %w", path, werr)
+	}
+	if cerr != nil {
+		return fmt.Errorf("close output %q: %w", path, cerr)
+	}
+	return nil
 }
 
 type browserDiscoverer func() (browserutil.Binary, error)
@@ -422,6 +462,9 @@ func parseKatanaFlags(ctx context.Context, args []string, workDir string, stdin 
 	if err := kf.fs.Parse(args); err != nil {
 		return nil, false, err
 	}
+	if kf.fs.NArg() > 0 {
+		return nil, false, fmt.Errorf("unexpected positional arguments: %s", strings.Join(kf.fs.Args(), " "))
+	}
 
 	usedStreamList, err := resolveKatanaOptions(ctx, options, raw, workDir, stdin)
 	if err != nil {
@@ -431,12 +474,12 @@ func parseKatanaFlags(ctx context.Context, args []string, workDir string, stdin 
 }
 
 func resolveKatanaOptions(ctx context.Context, options *katanatypes.Options, raw *katanaRawFileSlices, workDir string, stdin io.Reader) (bool, error) {
-	// Validate and resolve pure filesystem path options.
+	// Resolve against workDir BEFORE validating so relative traversals such as
+	// ../../dev/fd/4 and workDir symlinks cannot bypass WithAllowedFDs.
 	for _, field := range []*string{
 		&options.Resume,
 		&options.FormConfig,
 		&options.FieldConfig,
-		&options.ErrorLogFile,
 		&options.StoreResponseDir,
 		&options.ChromeDataDir,
 		&options.SystemChromePath,
@@ -444,48 +487,27 @@ func resolveKatanaOptions(ctx context.Context, options *katanatypes.Options, raw
 		if *field == "" {
 			continue
 		}
+		*field = toolargs.ResolvePath(*field, workDir)
 		if err := toolargs.ValidateNonStreamPath(ctx, *field); err != nil {
 			return false, err
 		}
-		*field = toolargs.ResolvePath(*field, workDir)
 	}
-	if options.OutputFile != "" && options.OutputFile != "-" && !toolargs.IsStdoutPath(options.OutputFile) {
-		if err := toolargs.ValidateNonStreamPath(ctx, options.OutputFile); err != nil {
+	if options.OutputFile != "" {
+		options.OutputFile = toolargs.ResolvePath(options.OutputFile, workDir)
+		if err := toolargs.ValidateOutputPath(ctx, options.OutputFile); err != nil {
 			return false, err
 		}
-		options.OutputFile = toolargs.ResolvePath(options.OutputFile, workDir)
 	}
 
-	var stdinLoaded bool
-	var stdinBytes []byte
-	readStdin := func(path string) ([]byte, error) {
-		if !stdinLoaded {
-			data, err := toolargs.ReadInputBytes(ctx, path, stdin)
-			if err != nil {
-				return nil, err
-			}
-			stdinBytes = data
-			stdinLoaded = true
-		}
-		return stdinBytes, nil
-	}
+	stdin = toolargs.CacheStdin(stdin)
 
 	resolveSlice := func(dst *goflags.StringSlice, values []string, opts goflags.Options, allowBareDash bool) (bool, error) {
 		usedStream := false
 		for _, value := range values {
-			isStream := toolargs.IsDeviceStreamPath(value)
-			if allowBareDash && value == "-" {
-				isStream = true
-			}
-			if isStream {
+			candidate := toolargs.ResolvePath(value, workDir)
+			if toolargs.IsStreamInputPath(candidate, allowBareDash) {
 				usedStream = true
-				var data []byte
-				var err error
-				if toolargs.IsStdinPath(value) {
-					data, err = readStdin(value)
-				} else {
-					data, err = toolargs.ReadInputBytes(ctx, value, stdin)
-				}
+				data, err := toolargs.ReadInputBytes(ctx, candidate, stdin)
 				if err != nil {
 					return usedStream, err
 				}
@@ -496,7 +518,7 @@ func resolveKatanaOptions(ctx context.Context, options *katanatypes.Options, raw
 				*dst = append(*dst, items...)
 				continue
 			}
-			resolved := resolveKatanaExistingFile(value, workDir)
+			resolved := toolargs.ResolveExistingPath(value, workDir)
 			items, err := goflags.ToStringSlice(resolved, opts)
 			if err != nil {
 				return usedStream, err
@@ -528,17 +550,6 @@ func resolveKatanaOptions(ctx context.Context, options *katanatypes.Options, raw
 		}
 	}
 	return usedStreamList, nil
-}
-
-func resolveKatanaExistingFile(value, workDir string) string {
-	if workDir == "" || value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") || strings.Contains(value, "://") {
-		return value
-	}
-	candidate := filepath.Join(workDir, value)
-	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-		return candidate
-	}
-	return value
 }
 
 func parseStreamSliceBytes(data []byte, opts goflags.Options, stripHashComments bool) ([]string, error) {

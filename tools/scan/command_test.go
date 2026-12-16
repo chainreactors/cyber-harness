@@ -1737,4 +1737,30 @@ func TestScanRejectsUnforwardedFDDictAndRuleFlags(t *testing.T) {
 			t.Fatalf("scan %s %s err = %v, want unforwarded FD error", flag, fdPath, runErr)
 		}
 	}
+
+	// Built-in presets (`--dict default`, `--rule default`) stay intact under workDir,
+	// while existing relative files resolve to full paths.
+	dir := t.TempDir()
+	dictFile := filepath.Join(dir, "custom.txt")
+	if err := os.WriteFile(dictFile, []byte("admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-i", "http://127.0.0.1", "--dict", "default", "--rule", "default", "--dict", "custom.txt"}
+	resolved := toolargs.ResolveRelativePaths(args, scanFileFlags, scanValueFlags, dir)
+	resolved = toolargs.ResolveRelativeExistingPaths(resolved, scanExistingFileFlags, scanValueFlags, dir)
+	want := []string{"-i", "http://127.0.0.1", "--dict", "default", "--rule", "default", "--dict", dictFile}
+	if !reflect.DeepEqual(resolved, want) {
+		t.Fatalf("scan preset/existing resolution = %#v, want %#v", resolved, want)
+	}
+
+	// Cached stdin allows `-l -` and `--dict -` (or duplicate `-l -`) without draining.
+	cached := toolargs.CacheStdin(strings.NewReader("http://127.0.0.1:1\n"))
+	first, err := toolargs.ReadTargetLines(t.Context(), "-", cached)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first ReadTargetLines = %v, %v", first, err)
+	}
+	second, err := toolargs.ReadTargetLines(t.Context(), "-", cached)
+	if err != nil || !reflect.DeepEqual(second, first) {
+		t.Fatalf("second ReadTargetLines = %v, %v, want %v", second, err, first)
+	}
 }

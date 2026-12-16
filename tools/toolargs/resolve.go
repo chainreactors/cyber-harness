@@ -19,7 +19,7 @@ func ResolveRelativePaths(args []string, fileFlags, valueFlags map[string]bool, 
 // Use this for dual-purpose flags (such as katana's -list/-u/-r/-H or gogo's -w/-F)
 // that accept either a literal value (URL, preset, header) or a file path.
 func ResolveRelativeExistingPaths(args []string, fileFlags, valueFlags map[string]bool, workDir string) []string {
-	return resolveRelativeFlags(args, fileFlags, valueFlags, workDir, resolveExistingFilePath)
+	return resolveRelativeFlags(args, fileFlags, valueFlags, workDir, ResolveExistingPath)
 }
 
 func resolveRelativeFlags(args []string, fileFlags, valueFlags map[string]bool, workDir string, resolve func(value, workDir string) string) []string {
@@ -67,11 +67,18 @@ func ResolvePath(value, workDir string) string {
 	return filepath.Join(workDir, value)
 }
 
-func resolveExistingFilePath(value, workDir string) string {
+// ResolveExistingPath resolves value relative to workDir only when the
+// resulting path exists on disk as a non-directory file; otherwise value is
+// returned unchanged so literal values (URLs, built-in presets, headers,
+// base64 payloads) are preserved.
+func ResolveExistingPath(value, workDir string) string {
 	if workDir == "" || value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") || IsStreamListPath(value) || strings.Contains(value, "://") {
 		return value
 	}
 	candidate := filepath.Join(workDir, value)
+	if IsStreamInputPath(candidate, false) {
+		return candidate
+	}
 	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 		return candidate
 	}

@@ -224,6 +224,9 @@ func (t *BashTool) HideCommands(names ...string) {
 }
 
 func (t *BashTool) isCommandAllowed(name string) bool {
+	if isReservedShellName(name) {
+		return false
+	}
 	t.bridgeMu.Lock()
 	_, hidden := t.hiddenCommands[name]
 	t.bridgeMu.Unlock()
@@ -245,11 +248,11 @@ func (t *BashTool) commandNames() []string {
 		return nil
 	}
 	names := reg.Names()
-	if len(hidden) == 0 {
-		return names
-	}
 	visible := make([]string, 0, len(names))
 	for _, name := range names {
+		if isReservedShellName(name) {
+			continue
+		}
 		if _, isHidden := hidden[name]; !isHidden {
 			visible = append(visible, name)
 		}
@@ -492,7 +495,7 @@ func (t *BashTool) start(ctx context.Context, command string, options Options) (
 	env := mergeEnv(os.Environ(), t.runEnv(options.Env))
 	shell := t.Shell()
 
-	if options.interactive && len(options.argv) > 0 && !t.isBridgeCommand(options.argv[0]) && !isShellBuiltin(shell, options.argv[0]) {
+	if options.interactive && len(options.argv) > 0 && !t.isBridgeCommandForShell(options.argv[0], shell) && !isShellBuiltin(shell, options.argv[0]) {
 		ttyEnv := env
 		if shell.POSIX {
 			ttyEnv = withLogicalPWD(ttyEnv, workDir)
@@ -646,26 +649,78 @@ func procSpec(name, command string, timeout time.Duration) proc.Spec {
 	return proc.Spec{Name: name, Command: command, Timeout: timeout, StripANSI: true}
 }
 
+func isWindowsCommandMatch(shell ShellInfo) bool {
+	return runtime.GOOS == "windows" || shell.Kind == "cmd" || shell.Kind == "pwsh" || shell.Kind == "powershell"
+}
+
+func stripWindowsExeSuffix(name string) string {
+	if len(name) > 4 && strings.EqualFold(name[len(name)-4:], ".exe") {
+		return name[:len(name)-4]
+	}
+	return name
+}
+
 func (t *BashTool) isBridgeCommand(name string) bool {
-	if name == "" {
+	return t.isBridgeCommandForShell(name, t.Shell())
+}
+
+func (t *BashTool) isBridgeCommandForShell(name string, shell ShellInfo) bool {
+	if name == "" || strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	winMatch := isWindowsCommandMatch(shell)
+	lookup := name
+	if winMatch {
+		lookup = stripWindowsExeSuffix(lookup)
+	}
+	if lookup == "" || isReservedShellName(lookup) {
 		return false
 	}
 	t.bridgeMu.Lock()
 	reg := t.registry
-	_, hidden := t.hiddenCommands[name]
+	var hidden map[string]struct{}
+	if len(t.hiddenCommands) > 0 {
+		hidden = make(map[string]struct{}, len(t.hiddenCommands))
+		for k := range t.hiddenCommands {
+			hidden[k] = struct{}{}
+		}
+	}
 	t.bridgeMu.Unlock()
-	if reg == nil || hidden {
+	if reg == nil {
 		return false
 	}
-	return reg.Has(name)
+	if !winMatch {
+		if _, isHidden := hidden[lookup]; isHidden {
+			return false
+		}
+		return reg.Has(lookup)
+	}
+	for _, registered := range reg.Names() {
+		if !strings.EqualFold(registered, lookup) {
+			continue
+		}
+		if _, isHidden := hidden[registered]; isHidden {
+			return false
+		}
+		return !isReservedShellName(registered)
+	}
+	return false
 }
 
 func (t *BashTool) classifyTmuxControl(command string, shell ShellInfo) string {
-	if !t.isBridgeCommand("tmux") {
+	if !t.isBridgeCommandForShell("tmux", shell) {
 		return ""
 	}
 	argv, ok := extractSimpleCommand(command, shell, true)
-	if !ok || len(argv) == 0 || argv[0] != "tmux" {
+	if !ok || len(argv) == 0 {
+		return ""
+	}
+	cmdName := argv[0]
+	if isWindowsCommandMatch(shell) {
+		if !strings.EqualFold(stripWindowsExeSuffix(cmdName), "tmux") {
+			return ""
+		}
+	} else if cmdName != "tmux" {
 		return ""
 	}
 	if len(argv) >= 2 && (argv[1] == "capture-pane" || argv[1] == "peek") && slices.Contains(argv[2:], "--full") {

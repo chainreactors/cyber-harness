@@ -121,13 +121,16 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	args := toolargs.NormalizeFlags(execution.Args, neutronKnownFlags, neutronFlagAliases, neutronValueFlags)
 	var flags neutronFlags
 	parser := toolargs.NewGoFlagsParser("neutron", &flags)
-	_, err = parser.ParseArgs(args)
+	remaining, err := parser.ParseArgs(args)
 	if err != nil {
 		if flagsErr, ok := err.(*goflags.Error); ok && flagsErr.Type == goflags.ErrHelp {
 			fmt.Fprint(execution.Stdout, c.Usage()+"\n")
 			return nil, nil
 		}
 		return nil, fmt.Errorf("neutron: %w", err)
+	}
+	if len(remaining) > 0 {
+		return nil, fmt.Errorf("neutron: unexpected positional arguments: %s", strings.Join(remaining, " "))
 	}
 	if flags.Debug {
 		restoreDebug := telemetry.ActivateDebug(c.Logger)
@@ -145,21 +148,17 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	for i, tp := range flags.Templates {
 		flags.Templates[i] = toolargs.ResolvePath(tp, workDir)
 	}
-	if flags.OutputFile != "" && flags.OutputFile != "-" && !toolargs.IsStdoutPath(flags.OutputFile) {
-		if toolargs.IsStdinPath(flags.OutputFile) {
-			return nil, fmt.Errorf("neutron output: cannot write to stdin %q", flags.OutputFile)
-		}
-		if fd, ok := toolargs.ParseFDPath(flags.OutputFile); ok && fd >= 3 && !toolargs.IsFDAllowed(ctx, fd) {
-			return nil, fmt.Errorf("neutron output: %w", toolargs.ValidateNonStreamPath(ctx, flags.OutputFile))
-		}
+	if err := toolargs.ValidateOutputPath(ctx, flags.OutputFile); err != nil {
+		return nil, fmt.Errorf("neutron output: %w", err)
 	}
 
-	targets, err := readNeutronTargets(ctx, flags.Inputs, flags.Input, flags.ListFile, execution.Stdin)
+	stdin := toolargs.CacheStdin(execution.Stdin)
+	targets, err := readNeutronTargets(ctx, flags.Inputs, flags.Input, flags.ListFile, stdin)
 	if err != nil {
 		return nil, err
 	}
 	if len(targets) == 0 && !flags.TemplateList {
-		if toolargs.IsStreamListPath(flags.ListFile) {
+		if toolargs.IsStreamInputPath(flags.ListFile, true) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("neutron: no input targets")
@@ -179,7 +178,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	// compile time, so a zero-proxy loader would let an explicit template dial
 	// the target directly even though the command itself has a proxy configured.
 	proxyURL := coretool.ResolveExecutionEgress(execution, c.Proxy).ProxyURL
-	loadedTemplates, err := loadNeutronTemplatePaths(ctx, flags.Templates, execution.Stdin, proxyURL)
+	loadedTemplates, err := loadNeutronTemplatePaths(ctx, flags.Templates, stdin, proxyURL)
 	if err != nil {
 		return nil, err
 	}
@@ -278,18 +277,13 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 }
 
 var neutronKnownFlags = map[string]struct{}{
-	"-target": {}, "-list": {}, "-templates": {}, "-id": {}, "-exclude-id": {},
+	"-target": {}, "-input": {}, "-list": {}, "-templates": {}, "-id": {}, "-exclude-id": {},
 	"-finger": {}, "-tags": {}, "-tag": {}, "-exclude-tags": {}, "-severity": {},
 	"-exclude-severity": {}, "-max-per-finger": {}, "-concurrency": {}, "-rate-limit": {},
 	"-timeout": {}, "-output": {}, "-json": {}, "-jsonl": {}, "-silent": {},
 	"-stats": {}, "-no-stats": {}, "-match-only": {}, "-all": {}, "-template-list": {},
 	"-restrict-templates": {},
 	"-debug":              {},
-	"-rl":                 {},
-	"-etags":              {},
-	"-eid":                {},
-	"-es":                 {},
-	"-tl":                 {},
 }
 
 var neutronFlagAliases = map[string]string{
@@ -304,7 +298,7 @@ func (c *Command) writeOrReturn(ctx context.Context, path, content string, stdou
 	if path == "" || path == "-" || toolargs.IsStdoutPath(path) {
 		return content, nil
 	}
-	if !toolargs.IsStreamListPath(path) {
+	if !toolargs.IsStreamInputPath(path, true) {
 		path = filepath.Clean(path)
 		if dir := filepath.Dir(path); dir != "." && dir != "" {
 			if err := os.MkdirAll(dir, 0755); err != nil {
@@ -360,7 +354,7 @@ func loadNeutronTemplatePaths(ctx context.Context, paths []string, stdin io.Read
 			continue
 		}
 		loadPath := path
-		if toolargs.IsStreamListPath(path) {
+		if toolargs.IsStreamInputPath(path, true) {
 			tmpPath, _, matErr := toolargs.MaterializeInputFile(ctx, path, stdin)
 			if matErr != nil {
 				if ctx != nil && ctx.Err() != nil {

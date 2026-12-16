@@ -3,12 +3,17 @@ package search
 import (
 	"bytes"
 	"context"
-	coretool "github.com/chainreactors/cyber/core/tool"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 func execFetch(t *testing.T, cmd *FetchCommand, args []string) string {
@@ -318,5 +323,36 @@ func TestFetchExtractHintFiltersContent(t *testing.T) {
 	out := execFetch(t, cmd, []string{server.URL, "--extract", "CVSS"})
 	if !strings.Contains(out, "CVSS 9.8") {
 		t.Fatalf("output = %q, want CVSS section", out)
+	}
+}
+
+func TestFetchCommandRejectsUnforwardedFDCABundle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("/dev/fd allowlist is Unix-only")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+
+	cmd := NewFetchCommand()
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	var out bytes.Buffer
+	_, err = cmd.Run(guarded, &coretool.Execution{
+		Args:   []string{srv.URL},
+		Dir:    t.TempDir(),
+		Env:    []string{fmt.Sprintf("SSL_CERT_FILE=/dev/fd/%d", pr.Fd())},
+		Stdout: &out,
+		Stderr: &out,
+	})
+	if err == nil || !strings.Contains(err.Error(), "not forwarded") {
+		t.Fatalf("fetch SSL_CERT_FILE unforwarded FD err = %v, want not forwarded", err)
 	}
 }

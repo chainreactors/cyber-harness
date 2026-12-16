@@ -21,6 +21,7 @@ import (
 	toolpb "github.com/chainreactors/cyber/aop/tool"
 	coreevents "github.com/chainreactors/cyber/core/events"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 // run is a small harness: parse args, execute against a real server, capture
@@ -1111,5 +1112,69 @@ func TestCurlMaxTimeBoundsStalledStdinAndDashOutputRouting(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(workDir, "-")); !os.IsNotExist(statErr) {
 		t.Fatalf("curl dash output created literal '-' file: statErr=%v", statErr)
+	}
+
+	// 3. -s -c /dev/fd/99 under bridge allowlist must fail instead of silently succeeding.
+	if runtime.GOOS != "windows" {
+		guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+		_, err := New().Run(guarded, &coretool.Execution{
+			Args:   []string{"-s", "-c", "/dev/fd/99", srv.URL},
+			Dir:    workDir,
+			Stdout: io.Discard,
+			Stderr: io.Discard,
+		})
+		if err == nil || !strings.Contains(err.Error(), "curl: (23)") {
+			t.Fatalf("curl -s -c /dev/fd/99 err = %v, want curl (23)", err)
+		}
+
+		// 4. CURL_CA_BUNDLE pointing to an unforwarded host FD must be blocked by WithAllowedFDs.
+		caR, caW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer caR.Close()
+		defer caW.Close()
+		_, err = New().Run(guarded, &coretool.Execution{
+			Args:   []string{srv.URL},
+			Dir:    workDir,
+			Env:    []string{fmt.Sprintf("CURL_CA_BUNDLE=/dev/fd/%d", caR.Fd())},
+			Stdout: io.Discard,
+			Stderr: io.Discard,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not forwarded") {
+			t.Fatalf("curl CURL_CA_BUNDLE unforwarded FD err = %v, want not forwarded", err)
+		}
+
+		// 5. -m bounds stalled output pipe (-o and --trace-ascii) and returns curl (28).
+		bigBody := strings.Repeat("Z", 512<<10)
+		bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, bigBody)
+		}))
+		defer bigSrv.Close()
+
+		for _, flag := range []string{"-o", "--trace-ascii"} {
+			t.Run("max_time_stalled_pipe_"+flag, func(t *testing.T) {
+				pr, pw, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pr.Close()
+				defer pw.Close()
+				allowed := toolargs.WithAllowedFDs(t.Context(), []int{int(pw.Fd())})
+				started := time.Now()
+				_, err = New().Run(allowed, &coretool.Execution{
+					Args:   []string{"-m", "0.08", flag, fmt.Sprintf("/dev/fd/%d", pw.Fd()), bigSrv.URL},
+					Dir:    workDir,
+					Stdout: io.Discard,
+					Stderr: io.Discard,
+				})
+				if err == nil || !strings.Contains(err.Error(), "curl: (28)") {
+					t.Fatalf("curl -m 0.08 %s stalled pipe err = %v, want curl (28)", flag, err)
+				}
+				if elapsed := time.Since(started); elapsed > 2*time.Second {
+					t.Fatalf("curl -m 0.08 %s stalled for %s", flag, elapsed)
+				}
+			})
+		}
 	}
 }

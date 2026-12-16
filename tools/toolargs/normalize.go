@@ -33,10 +33,32 @@ func NormalizeFlags(args []string, known map[string]struct{}, aliases map[string
 			normalized = "-" + key + suffix
 		}
 		out = append(out, normalized)
-		if !hasEq && vf != nil && (vf[normalized] || vf[arg]) && i+1 < len(args) {
+		if consumesNextArg(arg, normalized, hasEq, vf) && i+1 < len(args) {
 			i++
 			out = append(out, args[i])
 		}
 	}
 	return out
+}
+
+func consumesNextArg(arg, normalized string, hasEq bool, vf map[string]bool) bool {
+	if hasEq || vf == nil {
+		return false
+	}
+	if vf[normalized] || vf[arg] {
+		return true
+	}
+	if normalized != arg || len(arg) <= 2 || arg[0] != '-' || arg[1] == '-' {
+		return false
+	}
+	runes := []rune(arg[1:])
+	if vf["-"+string(runes[0])] {
+		return false
+	}
+	for _, r := range runes[:len(runes)-1] {
+		if vf["-"+string(r)] {
+			return false
+		}
+	}
+	return vf["-"+string(runes[len(runes)-1])]
 }

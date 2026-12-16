@@ -91,8 +91,10 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		if err := toolargs.ValidateFileFlags(ctx, args, gogoNonStreamFileFlags, gogoValueFlags); err != nil {
 			return nil, fmt.Errorf("gogo: %w", err)
 		}
-		if err := validateGogoPayloadFlags(ctx, args); err != nil {
-			return nil, fmt.Errorf("gogo: %w", err)
+		var payloadErr error
+		args, payloadErr = resolveAndValidateGogoPayloadFlags(ctx, args, workDir)
+		if payloadErr != nil {
+			return nil, fmt.Errorf("gogo: %w", payloadErr)
 		}
 		if mat.AllTargetsEmpty() && !hasExplicitGogoInput(args) {
 			return nil, nil
@@ -171,34 +173,44 @@ func expandGogoStdinFlags(args []string) []string {
 	return toolargs.ExpandGoFlagsShortArgs(args, gogoBoolShortFlags, gogoValueFlags, gogoStdinExpand)
 }
 
-func validateGogoPayloadFlags(ctx context.Context, args []string) error {
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
+func resolveAndValidateGogoPayloadFlags(ctx context.Context, args []string, workDir string) ([]string, error) {
+	out := append([]string(nil), args...)
+	for i := 0; i < len(out); i++ {
+		arg := out[i]
 		if arg == "--" {
-			return nil
+			return out, nil
 		}
 		var val string
-		var matched bool
+		var inlineEq, matched bool
 		if key, v, ok := strings.Cut(arg, "="); ok {
 			if key == "--payload" {
-				val, matched = v, true
+				val, inlineEq, matched = v, true, true
 			}
-		} else if arg == "--payload" && i+1 < len(args) {
+		} else if arg == "--payload" && i+1 < len(out) {
 			i++
-			val, matched = args[i], true
-		} else if gogoValueFlags[arg] && i+1 < len(args) {
+			val, matched = out[i], true
+		} else if gogoValueFlags[arg] && i+1 < len(out) {
 			i++
 		}
 		if !matched {
 			continue
 		}
-		if _, pathPart, ok := strings.Cut(val, "="); ok {
-			if err := toolargs.ValidateDevicePath(ctx, pathPart); err != nil {
-				return err
+		if name, pathPart, ok := strings.Cut(val, "="); ok {
+			if err := toolargs.ValidateDevicePath(ctx, toolargs.ResolvePath(pathPart, workDir)); err != nil {
+				return nil, err
+			}
+			resolved := toolargs.ResolveExistingPath(pathPart, workDir)
+			if resolved != pathPart {
+				rewritten := name + "=" + resolved
+				if inlineEq {
+					out[i] = "--payload=" + rewritten
+				} else {
+					out[i] = rewritten
+				}
 			}
 		}
 	}
-	return nil
+	return out, nil
 }
 
 func hasExplicitGogoInput(args []string) bool {
@@ -258,9 +270,10 @@ var gogoFileFlags = map[string]bool{
 	"-F": true, "--format": true,
 	"--exclude-file": true,
 	"--port-config":  true,
-	"--ef":           true, "--ff": true,
+	"--ff":           true,
 }
 
 var gogoExistingFileFlags = map[string]bool{
 	"-w": true, "--workflow": true,
+	"--ef": true,
 }

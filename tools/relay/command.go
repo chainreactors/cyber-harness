@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 
-	coreop "github.com/chainreactors/cyber/core/operation"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/tools/toolargs"
 )
@@ -45,10 +44,7 @@ func NewCommand(client *Client) coretool.Command {
 		Usage:           overview(),
 		DescriptionPath: DescriptionPath,
 		Run: func(ctx context.Context, execution *coretool.Execution) (any, error) {
-			dir := execution.Dir
-			if dir == "" {
-				dir = coreop.WorkDirFromContext(ctx, "")
-			}
+			dir := toolargs.ExecutionDir(ctx, execution.Dir, "")
 			return nil, run(ctx, client, dir, execution.Args, execution.Stdin, execution.Stdout)
 		},
 	}

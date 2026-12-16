@@ -169,7 +169,11 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	flags.Input = toolargs.ResolvePath(flags.Input, workDir)
 	flags.ListFile = toolargs.ResolvePath(flags.ListFile, workDir)
 	flags.OutputFile = toolargs.ResolvePath(flags.OutputFile, workDir)
+	if err := toolargs.ValidateOutputPath(ctx, flags.OutputFile); err != nil {
+		return nil, fmt.Errorf("proton: %w", err)
+	}
 
+	stdin := toolargs.CacheStdin(execution.Stdin)
 	var tempFiles []string
 	defer func() {
 		for _, p := range tempFiles {
@@ -179,8 +183,8 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	templatePaths := make([]string, 0, len(flags.Templates))
 	for _, tp := range flags.Templates {
 		tp = toolargs.ResolvePath(tp, workDir)
-		if toolargs.IsStreamListPath(tp) {
-			tmpPath, _, matErr := toolargs.MaterializeInputFile(ctx, tp, execution.Stdin)
+		if toolargs.IsStreamInputPath(tp, true) {
+			tmpPath, _, matErr := toolargs.MaterializeInputFile(ctx, tp, stdin)
 			if matErr != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -230,15 +234,15 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	}
 
 	// --- Resolve inputs ---
-	inputs, err := readInputs(ctx, flags.Input, flags.ListFile, remaining, execution.Stdin, workDir)
+	inputs, err := readInputs(ctx, flags.Input, flags.ListFile, remaining, stdin, workDir)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, fmt.Errorf("proton: %w", err)
 	}
-	if len(inputs) == 0 && flags.ListFile == "" && execution.Stdin != nil {
-		stdinPath, stdinBytes, stdinErr := toolargs.MaterializeInputFile(ctx, "-", execution.Stdin)
+	if len(inputs) == 0 && flags.ListFile == "" && stdin != nil {
+		stdinPath, stdinBytes, stdinErr := toolargs.MaterializeInputFile(ctx, "-", stdin)
 		if stdinErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -250,7 +254,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 			inputs = append(inputs, stdinPath)
 		}
 	}
-	if len(inputs) == 0 && flags.ListFile != "" && toolargs.IsStreamListPath(flags.ListFile) {
+	if len(inputs) == 0 && flags.ListFile != "" && toolargs.IsStreamInputPath(flags.ListFile, true) {
 		return nil, nil
 	}
 	if len(inputs) == 0 && len(flags.Expressions) == 0 {
@@ -272,14 +276,14 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	// ctx/--timeout cancels blocked pipes, and WithAllowedFDs blocks unforwarded FDs.
 	var stdinMaterialized string
 	for i, input := range inputs {
-		if !toolargs.IsStreamListPath(input) {
+		if !toolargs.IsStreamInputPath(input, true) {
 			continue
 		}
 		if toolargs.IsStdinPath(input) && stdinMaterialized != "" {
 			inputs[i] = stdinMaterialized
 			continue
 		}
-		tmpPath, _, matErr := toolargs.MaterializeInputFile(ctx, input, execution.Stdin)
+		tmpPath, _, matErr := toolargs.MaterializeInputFile(ctx, input, stdin)
 		if matErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -304,10 +308,20 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		if fErr != nil {
 			return nil, fmt.Errorf("proton: %w", fErr)
 		}
-		defer f.Close()
 		fileOut = f
 	}
+	closeFileOut := func() error {
+		if fileOut == nil {
+			return nil
+		}
+		f := fileOut
+		fileOut = nil
+		return f.Close()
+	}
+	defer func() { _ = closeFileOut() }()
 
+	var outMu sync.Mutex
+	var fileOutErr error
 	callback := func(uf file.Finding) {
 		if !sevFilter.allow(uf.Severity) {
 			return
@@ -321,10 +335,14 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 			atomic.AddInt64(&extractCount, 1)
 		}
 		c.EmitArtifactCtx(ctx, "proton", toolpb.ArtifactKindVuln, uf.FilePath, &uf)
-		writeFinding(execution.Stdout, uf, flags.JSON, inputs[0])
-		if fileOut != nil {
-			writeFinding(fileOut, uf, flags.JSON, inputs[0])
+		outMu.Lock()
+		_ = writeFinding(execution.Stdout, uf, flags.JSON, inputs[0])
+		if fileOut != nil && fileOutErr == nil {
+			if werr := writeFinding(fileOut, uf, flags.JSON, inputs[0]); werr != nil {
+				fileOutErr = werr
+			}
 		}
+		outMu.Unlock()
 	}
 
 	c.Logger.Infof("proton action=scanning targets=%d rules=%d", len(inputs), scanner.Stats.Rules)
@@ -347,6 +365,14 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		} else {
 			scanSingleFile(scanner, input, callback)
 		}
+	}
+
+	closeErr := closeFileOut()
+	if fileOutErr != nil {
+		return nil, fmt.Errorf("proton: write output %s: %w", flags.OutputFile, fileOutErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("proton: close output %s: %w", flags.OutputFile, closeErr)
 	}
 
 	// --- Summary ---
@@ -450,7 +476,7 @@ type jsonFinding struct {
 	Events       any      `json:"events,omitempty"`
 }
 
-func writeFinding(w interface{ Write([]byte) (int, error) }, f file.Finding, jsonMode bool, baseDir string) {
+func writeFinding(w interface{ Write([]byte) (int, error) }, f file.Finding, jsonMode bool, baseDir string) error {
 	if jsonMode {
 		data, _ := json.Marshal(jsonFinding{
 			TemplateID:   f.TemplateID,
@@ -463,22 +489,29 @@ func writeFinding(w interface{ Write([]byte) (int, error) }, f file.Finding, jso
 			File:         f.FilePath,
 			Events:       f.Events,
 		})
-		fmt.Fprintln(w, string(data))
-		return
+		_, err := fmt.Fprintln(w, string(data))
+		return err
 	}
 	relPath := f.FilePath
 	if r, err := filepath.Rel(baseDir, f.FilePath); err == nil {
 		relPath = r
 	}
-	fmt.Fprintf(w, "[%s] [%s] [%s] [%s] %s\n", f.TemplateName, f.Severity, f.Class, f.TemplateID, relPath)
+	if _, err := fmt.Fprintf(w, "[%s] [%s] [%s] [%s] %s\n", f.TemplateName, f.Severity, f.Class, f.TemplateID, relPath); err != nil {
+		return err
+	}
 	for _, ev := range f.Events {
 		val := truncate(ev.Value, 200)
 		if ev.Name != "" {
-			fmt.Fprintf(w, "   [%s:%s] [L%d] %s\n", ev.Type, ev.Name, ev.Line, val)
+			if _, err := fmt.Fprintf(w, "   [%s:%s] [L%d] %s\n", ev.Type, ev.Name, ev.Line, val); err != nil {
+				return err
+			}
 		} else {
-			fmt.Fprintf(w, "   [%s] [L%d] %s\n", ev.Type, ev.Line, val)
+			if _, err := fmt.Fprintf(w, "   [%s] [L%d] %s\n", ev.Type, ev.Line, val); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 func truncate(s string, max int) string {

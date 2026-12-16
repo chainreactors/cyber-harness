@@ -27,12 +27,19 @@ func (b *Base) SetProxy(proxy string) { b.Proxy = proxy }
 
 // ExecutionDir returns the directory of one invocation, checking the explicit
 // execution directory, then the operation context working directory, and
-// finally the command's fallback WorkDir.
-func (b *Base) ExecutionDir(ctx context.Context, dir string) string {
+// finally the provided fallback directory.
+func ExecutionDir(ctx context.Context, dir, fallback string) string {
 	if dir != "" {
 		return dir
 	}
-	return operation.WorkDirFromContext(ctx, b.WorkDir)
+	return operation.WorkDirFromContext(ctx, fallback)
+}
+
+// ExecutionDir returns the directory of one invocation, checking the explicit
+// execution directory, then the operation context working directory, and
+// finally the command's fallback WorkDir.
+func (b *Base) ExecutionDir(ctx context.Context, dir string) string {
+	return ExecutionDir(ctx, dir, b.WorkDir)
 }
 
 func (b *Base) InitLogger(logger telemetry.Logger) {

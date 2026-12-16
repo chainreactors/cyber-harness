@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -537,7 +536,7 @@ func (c *Command) execRecord(ctx context.Context, args []string) (string, error)
 		if len(args) < 3 {
 			return "", fmt.Errorf("playwright record --save: output file path required")
 		}
-		outPath := resolvePath(c.workDir, args[2])
+		outPath := c.resolveExecPath(ctx, args[2])
 		id, name := "recorded-template", "Recorded browser session"
 		for i := 3; i < len(args); i++ {
 			switch args[i] {
@@ -553,7 +552,7 @@ func (c *Command) execRecord(ctx context.Context, args []string) (string, error)
 				}
 			}
 		}
-		return recordSave(sess, outPath, id, name)
+		return recordSave(ctx, sess, outPath, id, name)
 
 	case "--stop":
 		if sess.rec == nil {
@@ -604,7 +603,7 @@ func recordDump(sess *Session, id, name string) (string, error) {
 	return string(data), nil
 }
 
-func recordSave(sess *Session, path, id, name string) (string, error) {
+func recordSave(ctx context.Context, sess *Session, path, id, name string) (string, error) {
 	if sess.rec == nil {
 		return "", fmt.Errorf("session %q is not recording", sess.Name)
 	}
@@ -618,7 +617,7 @@ func recordSave(sess *Session, path, id, name string) (string, error) {
 		return "", fmt.Errorf("marshal template: %w", err)
 	}
 
-	if err := os.WriteFile(path, data, 0640); err != nil {
+	if err := writeFile(ctx, path, data); err != nil {
 		return "", fmt.Errorf("write template: %w", err)
 	}
 	return fmt.Sprintf("Template saved: %s (%d actions)", path, sess.rec.len()), nil

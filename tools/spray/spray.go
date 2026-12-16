@@ -81,10 +81,6 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	workDir := c.ExecutionDir(ctx, execution.Dir)
 	args = toolargs.ResolveRelativePaths(args, sprayFileFlags, sprayValueFlags, workDir)
 	args = toolargs.ResolveRelativeExistingPaths(args, sprayExistingFileFlags, sprayValueFlags, workDir)
-	args, stdinURLs, usedStdinList, err := toolargs.ExtractStreamListFlags(ctx, args, sprayStreamListFlags, sprayValueFlags, execution.Stdin)
-	if err != nil {
-		return nil, fmt.Errorf("spray: %w", err)
-	}
 	mat, matErr := toolargs.MaterializeStreamFlags(ctx, args, sprayStreamFlags, sprayValueFlags, execution.Stdin)
 	if matErr != nil {
 		return nil, fmt.Errorf("spray: %w", matErr)
@@ -94,7 +90,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	if err := toolargs.ValidateFileFlags(ctx, args, sprayNonStreamFileFlags, sprayValueFlags); err != nil {
 		return nil, fmt.Errorf("spray: %w", err)
 	}
-	if ((usedStdinList && len(stdinURLs) == 0) || mat.AllTargetsEmpty()) && len(stdinURLs) == 0 && !hasExplicitSprayInput(args) {
+	if mat.AllTargetsEmpty() && !hasExplicitSprayInput(args) {
 		return nil, nil
 	}
 	release, err := scanengine.AcquireSpray(ctx)
@@ -111,15 +107,17 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	args = c.injectProxyURL(args, egress.ProxyURL)
 	runOpts := spraycore.RunOptions{
 		Output:        &buf,
-		DefaultConfig: ".spray.yaml",
+		DefaultConfig: toolargs.ResolvePath(".spray.yaml", workDir),
 		BeforePrepare: func(option *spraycore.Option) error {
 			if c.engine != nil {
 				c.engine.InstallResourceProvider()
 			}
 			if option != nil {
 				option.Quiet = !debug
-				if len(stdinURLs) > 0 {
-					option.URL = append(option.URL, stdinURLs...)
+				// Prevent upstream spray BuildTasks from falling back to host
+				// os.Stdin via files.HasStdin() when no input target was supplied.
+				if len(option.URL) == 0 && option.URLFile == "" && option.RawFile == "" && len(option.CIDRs) == 0 && option.ResumeFrom == "" {
+					return fmt.Errorf("no input targets specified (use -u, -l, -i, --raw, or --resume)")
 				}
 			}
 			return nil
@@ -223,11 +221,9 @@ var sprayExplicitInputFlags = map[string]bool{
 	"--print": true, "--init": true, "--version": true,
 }
 
-var sprayStreamListFlags = map[string]bool{
-	"-l": true, "--list": true,
-}
-
 var sprayStreamFlags = map[string]toolargs.StreamFlagSpec{
+	"-l":            {Mode: toolargs.StreamFlagLines, Target: true},
+	"--list":        {Mode: toolargs.StreamFlagLines, Target: true},
 	"--raw":         {Mode: toolargs.StreamFlagBytes, Target: true},
 	"--resume":      {Mode: toolargs.StreamFlagBytes, Target: true},
 	"-F":            {Mode: toolargs.StreamFlagBytes, Target: true},
@@ -255,13 +251,15 @@ var sprayNonStreamFileFlags = map[string]bool{
 var sprayFileFlags = map[string]bool{
 	"--resume": true, "-c": true, "--config": true,
 	"-l": true, "--list": true, "--baseline": true, "--raw": true,
-	"-d": true, "--dict": true, "-r": true, "--rules": true,
-	"-R": true, "--append-rule": true, "--append": true,
 	"-f": true, "--file": true, "--dump-file": true,
 	"-F": true, "--format": true,
 	"--extract-config": true, "--poc-config": true,
 }
 
 var sprayExistingFileFlags = map[string]bool{
+	"-d": true, "--dict": true,
+	"-r": true, "--rules": true,
+	"-R": true, "--append-rule": true,
+	"--append":      true,
 	"--finger-file": true,
 }

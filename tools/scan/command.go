@@ -96,8 +96,10 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
 	ctx = withInvocationProxy(ctx, egress.ProxyURL)
 	// Command output is consumed by agents and remote hosts as plain text.
+	workDir := c.ExecutionDir(ctx, execution.Dir)
 	args := toolargs.ExpandGoFlagsShortArgs(execution.Args, scanBoolShortFlags, scanValueFlags, nil)
-	args = toolargs.ResolveRelativePaths(args, scanFileFlags, scanValueFlags, c.ExecutionDir(ctx, execution.Dir))
+	args = toolargs.ResolveRelativePaths(args, scanFileFlags, scanValueFlags, workDir)
+	args = toolargs.ResolveRelativeExistingPaths(args, scanExistingFileFlags, scanValueFlags, workDir)
 	if !toolargs.HasAnyFlag(args, map[string]bool{"--no-color": true}, scanValueFlags) {
 		args = toolargs.InsertBeforeDoubleDash(args, "--no-color")
 	}
@@ -155,6 +157,7 @@ func (c *Command) execute(ctx context.Context, args []string, stdin io.Reader, s
 	if (verify == "on" || flags.Sniper) && !available {
 		return "", fmt.Errorf("scan: AI verification and sniper require a configured model provider")
 	}
+	stdin = toolargs.CacheStdin(stdin)
 	var tempFiles []string
 	defer func() {
 		for _, p := range tempFiles {
@@ -163,7 +166,7 @@ func (c *Command) execute(ctx context.Context, args []string, stdin io.Reader, s
 	}()
 	for _, list := range []*[]string{&flags.Dictionaries, &flags.Rules} {
 		for i, p := range *list {
-			if !toolargs.IsStreamListPath(p) {
+			if !toolargs.IsStreamInputPath(p, true) {
 				continue
 			}
 			tmpPath, _, matErr := toolargs.MaterializeInputFile(ctx, p, stdin)
@@ -182,7 +185,7 @@ func (c *Command) execute(ctx context.Context, args []string, stdin io.Reader, s
 		return "", err
 	}
 	if len(rawInputs) == 0 {
-		if toolargs.IsStreamListPath(flags.ListFile) {
+		if toolargs.IsStreamInputPath(flags.ListFile, true) {
 			return "", nil
 		}
 		return "", fmt.Errorf("scan: no input targets")
@@ -324,6 +327,8 @@ var (
 
 var scanFileFlags = map[string]bool{
 	"-l": true, "--list": true,
-	"-f": true, "--file": true,
+}
+
+var scanExistingFileFlags = map[string]bool{
 	"--dict": true, "--rule": true,
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/chainreactors/cyber/core/operation"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/tools/toolargs"
 )
@@ -46,10 +45,7 @@ func runCommand(ctx context.Context, execution *coretool.Execution) (any, error)
 			return nil, fmt.Errorf("unknown okf option %q", execution.Args[i])
 		}
 	}
-	dir := execution.Dir
-	if dir == "" {
-		dir = operation.WorkDirFromContext(ctx, "")
-	}
+	dir := toolargs.ExecutionDir(ctx, execution.Dir, "")
 	target := toolargs.ResolvePath(execution.Args[1], dir)
 	if err := toolargs.ValidateNonStreamPath(ctx, target); err != nil {
 		return nil, err

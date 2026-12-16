@@ -701,4 +701,55 @@ func TestProtonExplicitStreamInputsMultiGroupAndFDGuard(t *testing.T) {
 			t.Fatalf("proton %v err = %v, want unforwarded FD error", args, runErr)
 		}
 	}
+
+	// 5. Empty `-l -` still validates `-o` against unforwarded FD / symlink before early return.
+	fdLink := filepath.Join(dir, "fd-out-link")
+	if err := os.Symlink(fdPath, fdLink); err != nil {
+		t.Fatal(err)
+	}
+	for _, outTarget := range []string{fdPath, "fd-out-link"} {
+		_, runErr := command.Run(restrictedCtx, &coretool.Execution{
+			Args:   []string{"-l", "-", "-o", outTarget},
+			Dir:    dir,
+			Stdin:  strings.NewReader("# only comment\n"),
+			Stdout: io.Discard,
+			Stderr: io.Discard,
+		})
+		if runErr == nil || !strings.Contains(runErr.Error(), "not forwarded") {
+			t.Fatalf("proton -l - (empty) -o %s err = %v, want unforwarded FD error", outTarget, runErr)
+		}
+	}
+
+	// 6. Repeated stdin consumers (`-i - -i -`) share cached stdin instead of draining the second read.
+	out.Reset()
+	if _, err := command.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-i", "-", "-i", "-", "-j"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"),
+		Stdout: &out,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("proton -i - -i - failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("proton -i - -i - missed finding: %s", out.String())
+	}
+
+	// 7. Output write errors on `-o` (broken forwarded pipe) are propagated instead of ignored.
+	epR, epW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = epR.Close() // close read end so writing returns EPIPE
+	defer epW.Close()
+	epCtx := toolargs.WithAllowedFDs(t.Context(), []int{int(epW.Fd())})
+	if _, err := command.Run(epCtx, &coretool.Execution{
+		Args:   []string{"-i", "-", "-j", "-o", fmt.Sprintf("/dev/fd/%d", epW.Fd())},
+		Dir:    dir,
+		Stdin:  strings.NewReader("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"),
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err == nil {
+		t.Fatal("proton -o <broken pipe> succeeded unexpectedly; write error was dropped")
+	}
 }
