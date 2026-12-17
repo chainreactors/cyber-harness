@@ -212,12 +212,16 @@ func (a *captureAddon) Requestheaders(f *mitmproxy.Flow) {
 
 // HTTPConnectError records a CONNECT whose tunnel could not be established.
 // It has no body state, but the failure is still attributed to the calling
-// invocation. The hook runs before the client receives its failure.
+// invocation, up to maxConnectErrorsPerOwner records per lease. The hook runs
+// before the client receives its failure.
 func (a *captureAddon) HTTPConnectError(f *mitmproxy.Flow, err error) {
 	if err == nil || a.hub == nil || a.hub.stopping.Load() || !a.hub.recording.Load() || f == nil || f.Request == nil {
 		return
 	}
 	if f.Request.URL != nil && !a.hub.captureHostAllowed(f.Request.URL.Hostname()) {
+		return
+	}
+	if !a.hub.allowConnectError(correlationTokenOf(f)) {
 		return
 	}
 	newCaptureState(a.hub, f).finish(err)

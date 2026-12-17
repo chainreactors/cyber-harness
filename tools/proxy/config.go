@@ -52,15 +52,16 @@ func NewHub(workDir, originalProxy string, capture bool, registry *hooks.Registr
 }
 
 type correlationLease struct {
-	operation  *operationpb.Ref
-	invocation operation.Invocation
-	cancel     func(error) bool
-	dial       proxyclient.Dial
-	mu         sync.Mutex
-	active     int
-	released   bool
-	done       chan struct{}
-	doneOnce   sync.Once
+	operation     *operationpb.Ref
+	invocation    operation.Invocation
+	cancel        func(error) bool
+	dial          proxyclient.Dial
+	mu            sync.Mutex
+	active        int
+	released      bool
+	connectErrors int
+	done          chan struct{}
+	doneOnce      sync.Once
 }
 
 type resolvedCorrelation struct {
@@ -155,6 +156,35 @@ func (h *Hub) resolveCorrelation(token string) resolvedCorrelation {
 		h.correlationMu.RUnlock()
 	}
 	return resolvedCorrelation{operation: &operationpb.Ref{Correlation: operationpb.Correlation_CORRELATION_UNATTRIBUTED}}
+}
+
+// maxConnectErrorsPerOwner bounds how many failed CONNECTs one lease (or the
+// unattributed pool) records. A port scan fails tens of thousands of tunnels;
+// without a bound those records cycle the flow ring and evict the real HTTP
+// exchanges of concurrent calls before anyone reads them.
+const maxConnectErrorsPerOwner = 64
+
+// allowConnectError reserves one failed-CONNECT record for token's lease. Each
+// lease counts independently and its budget is dropped with the lease. Tokens
+// without a live lease share one hub-wide budget.
+func (h *Hub) allowConnectError(token string) bool {
+	if h == nil {
+		return false
+	}
+	h.correlationMu.RLock()
+	lease := h.correlations[token]
+	if lease != nil {
+		lease.mu.Lock()
+		allowed := !lease.released && lease.connectErrors < maxConnectErrorsPerOwner
+		if allowed {
+			lease.connectErrors++
+		}
+		lease.mu.Unlock()
+		h.correlationMu.RUnlock()
+		return allowed
+	}
+	h.correlationMu.RUnlock()
+	return h.unattributedConnectErrors.Add(1) <= maxConnectErrorsPerOwner
 }
 
 func egressURL(base, token string) string {
