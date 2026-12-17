@@ -13,25 +13,25 @@ require (
 	github.com/carapace-sh/carapace v1.16.3
 	github.com/chainreactors/crtm v0.0.3-0.20260924103954-9432523918ae
 	github.com/chainreactors/fingers v1.2.2-0.20260714063144-070758342f45
-	github.com/chainreactors/gogo/v2 v2.15.1-0.20260728051744-a278b33d8744
+	github.com/chainreactors/gogo/v2 v2.15.1-0.20261217195019-4e19ca494e58
 	github.com/chainreactors/ioa v0.1.2-0.20261114095210-c8126691b2f2
 	github.com/chainreactors/libcstx/go v0.4.2-0.20260915062605-a4bd085cbb12
 	github.com/chainreactors/logs v0.0.0-20260624034259-9aaea4aa52cc
 	github.com/chainreactors/neutron v0.1.1-0.20260714062907-716c6b167cb6
 	github.com/chainreactors/proton v0.3.3-0.20260707162538-471f99ea6131
-	github.com/chainreactors/proxyclient v1.1.1-0.20260728110701-74504679dc47
+	github.com/chainreactors/proxyclient v1.1.1-0.20261217194719-f8af52121841
 	github.com/chainreactors/proxyclient/extra v0.0.0-20260527160727-36cf133952c3
 	github.com/chainreactors/sdk v0.3.4-0.20260708104745-dcad8620f5e9
 	github.com/chainreactors/sdk/gogo v0.0.0-20260708104745-dcad8620f5e9
 	github.com/chainreactors/sdk/spray v0.0.0-20260708104745-dcad8620f5e9
 	github.com/chainreactors/sdk/zombie v0.0.0-20260708104745-dcad8620f5e9
-	github.com/chainreactors/spray v1.3.3-0.20260704194611-7ce7b850d447
+	github.com/chainreactors/spray v1.3.3-0.20261217194729-5ad5d9fc7f9a
 	github.com/chainreactors/tui/console v0.0.0-20260712082522-2ba36ad7841f
 	github.com/chainreactors/tui/readline v0.0.0-20261010062516-bb32632d1a4e
-	github.com/chainreactors/utils v0.0.0-20260711153742-f3d210a5fa9d
-	github.com/chainreactors/utils/mitmproxy v0.0.0-20261002195803-fc9e07c4b4fd
-	github.com/chainreactors/utils/parsers v0.0.3
-	github.com/chainreactors/utils/proc v0.0.0-20261002195803-fc9e07c4b4fd
+	github.com/chainreactors/utils v0.0.0-20261217194724-db0883c0c3d5
+	github.com/chainreactors/utils/mitmproxy v0.0.0-20261217194724-db0883c0c3d5
+	github.com/chainreactors/utils/parsers v0.0.4-0.20261217194724-db0883c0c3d5
+	github.com/chainreactors/utils/proc v0.0.0-20261217194724-db0883c0c3d5
 	github.com/chainreactors/zombie v1.3.1-0.20260809133033-0d0df6fa50f5
 	github.com/charmbracelet/bubbles v1.0.0
 	github.com/charmbracelet/glamour v1.0.0
