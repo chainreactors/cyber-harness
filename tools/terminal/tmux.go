@@ -51,9 +51,6 @@ func NewTmuxCommand(bash *BashTool) coretool.Command {
 }
 
 func (t *tmuxCommand) run(ctx context.Context, execution *coretool.Execution) (any, error) {
-	if execution.ID != "" {
-		t.manager.SetKind(execution.ID, tmuxControlKind)
-	}
 	args := execution.Args
 	var result string
 	var err error
@@ -68,7 +65,7 @@ func (t *tmuxCommand) run(ctx context.Context, execution *coretool.Execution) (a
 		case "send", "send-keys":
 			result, err = t.cmdSendKeys(args[1:])
 		case "peek", "capture-pane":
-			result, err = t.cmdCapturePane(args[1:], execution.ID)
+			result, err = t.cmdCapturePane(args[1:])
 		case "kill", "kill-session":
 			result, err = t.cmdKillSession(args[1:])
 		case "wait", "wait-for":
@@ -174,25 +171,11 @@ func sessionCommand(shell ShellInfo, parts []string) (cmdLine string, directArgv
 	}
 	cmdLine = parts[0]
 	// Only attach directly to a PTY when the single string is a plain command
-	// with no shell operators, globs, or variable expansions.
-	if !hasShellMeta(cmdLine) {
-		if argv, err := coretool.SplitCommandLine(cmdLine); err == nil && len(argv) > 0 && argv[0] != "" && !strings.Contains(argv[0], "=") {
-			directArgv = argv
-		}
+	// with no unquoted shell operators, globs, or expansions.
+	if argv, ok := extractSimpleCommand(cmdLine, shell, false); ok {
+		directArgv = argv
 	}
 	return cmdLine, directArgv
-}
-
-func hasShellMeta(s string) bool {
-	if strings.ContainsAny(s, "|&;<>()`*?[{#~!\n\r") {
-		return true
-	}
-	for i := 0; i < len(s)-1; i++ {
-		if s[i] == '$' && strings.IndexByte(" \t\r\n'\"", s[i+1]) < 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // createSession starts the session's command. A detached session outlives the
@@ -204,6 +187,9 @@ func (t *tmuxCommand) createSession(ctx context.Context, cmdParts []string, name
 	options := Options{Name: name, Timeout: timeout, TimeoutSet: true, interactive: true, argv: directArgv}
 	if parent != nil {
 		options.route = parent.Route
+		if parent.Dir != "" {
+			options.WorkDir = parent.Dir
+		}
 	}
 	execution, err := t.start(ctx, cmdLine, options)
 	if err != nil {
@@ -259,7 +245,13 @@ func (t *tmuxCommand) cmdSendKeys(args []string) (string, error) {
 		return "", fmt.Errorf("tmux send-keys: keys required")
 	}
 	info, ok := t.manager.Get(id)
-	isTTY := ok && info.Shape == proc.ShapeTTY
+	if !ok {
+		return "", fmt.Errorf("no such session: %s", id)
+	}
+	if !info.State.Active() {
+		return "", fmt.Errorf("session %s already finished", id)
+	}
+	isTTY := info.Shape == proc.ShapeTTY
 	enter := byte('\n')
 	if isTTY {
 		enter = '\r'
@@ -301,7 +293,7 @@ func (t *tmuxCommand) cmdSendKeys(args []string) (string, error) {
 		}
 	}
 	if interrupt {
-		if err := t.manager.Stop(id, proc.StopOptions{From: proc.SigInterrupt}); err != nil {
+		if err := t.manager.Stop(id, proc.StopOptions{From: proc.SigInterrupt, Reason: "interrupted by C-c"}); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("sent C-c to %s", id), nil
@@ -310,7 +302,7 @@ func (t *tmuxCommand) cmdSendKeys(args []string) (string, error) {
 }
 
 // capture-pane -t <id> [-p] [-n lines] [-c bytes] [--full]
-func (t *tmuxCommand) cmdCapturePane(args []string, selfID string) (string, error) {
+func (t *tmuxCommand) cmdCapturePane(args []string) (string, error) {
 	id, rest := parseTarget(args)
 	if id == "" {
 		return "", fmt.Errorf("tmux capture-pane: -t <id> required")
@@ -336,9 +328,6 @@ func (t *tmuxCommand) cmdCapturePane(args []string, selfID string) (string, erro
 				_, _ = fmt.Sscanf(rest[i], "%d", &bytes)
 			}
 		}
-	}
-	if full && selfID != "" {
-		t.manager.SetKind(selfID, tmuxFullCaptureKind)
 	}
 
 	if bytes > 0 {

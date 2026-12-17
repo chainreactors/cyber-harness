@@ -9,11 +9,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/headless"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/go-rod/rod/lib/launcher"
 )
 
@@ -196,8 +199,9 @@ func TestExecute_UnknownSubcommand(t *testing.T) {
 }
 
 func TestResolvePath_Absolute(t *testing.T) {
+	cmd := New(t.TempDir())
 	absolute := filepath.Join(t.TempDir(), "abs", "path.png")
-	got := resolvePath(t.TempDir(), absolute)
+	got := cmd.resolveExecPath(context.Background(), absolute)
 	if got != absolute {
 		t.Fatalf("expected %q, got %q", absolute, got)
 	}
@@ -205,10 +209,107 @@ func TestResolvePath_Absolute(t *testing.T) {
 
 func TestResolvePath_Relative(t *testing.T) {
 	workDir := t.TempDir()
+	cmd := New(workDir)
 	want := filepath.Join(workDir, "file.png")
-	got := resolvePath(workDir, "file.png")
+	got := cmd.resolveExecPath(context.Background(), "file.png")
 	if got != want {
 		t.Fatalf("expected %q, got %q", want, got)
+	}
+
+	execDir := t.TempDir()
+	ctx := withExecIO(context.Background(), playwrightExecIO{workDir: execDir})
+	wantExec := filepath.Join(execDir, "file.png")
+	if gotExec := cmd.resolveExecPath(ctx, "file.png"); gotExec != wantExec {
+		t.Fatalf("execution.Dir override: expected %q, got %q", wantExec, gotExec)
+	}
+}
+
+func TestPlaywrightExecutionDirAndFDAllowlist(t *testing.T) {
+	baseDir := t.TempDir()
+	execDir := t.TempDir()
+	cmd := New(baseDir)
+
+	// Relative record --save and writeFile honor execution.Dir over cmd.workDir.
+	cmd.initSessions()
+	rec := &recorder{}
+	rec.record(RecordedAction{Action: headless.ActionNavigate, Args: map[string]string{"url": "https://example.com"}})
+	cmd.sessions["s1"] = &Session{Name: "s1", rec: rec}
+
+	var stdout bytes.Buffer
+	if _, err := cmd.Run(context.Background(), &coretool.Execution{
+		Args:   []string{"record", "s1", "--save", "nested/poc.yaml"},
+		Dir:    execDir,
+		Stdout: &stdout,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("record --save: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(execDir, "nested", "poc.yaml")); err != nil {
+		t.Fatalf("expected template written under execution.Dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "nested", "poc.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("template unexpectedly written under baseDir: err=%v", err)
+	}
+
+	// Stream output ("-") routes to execution.Stdout without creating a literal "-" file.
+	stdout.Reset()
+	if _, err := cmd.Run(context.Background(), &coretool.Execution{
+		Args:   []string{"record", "s1", "--save", "-"},
+		Dir:    execDir,
+		Stdout: &stdout,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("record --save -: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "recorded-template") {
+		t.Fatalf("expected recorded YAML on execution.Stdout, got %q", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(execDir, "-")); !os.IsNotExist(err) {
+		t.Fatalf("record --save - unexpectedly created literal '-' file")
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
+	fdLink := filepath.Join(execDir, "fd-link")
+	if err := os.Symlink(fdPath, fdLink); err != nil {
+		t.Fatalf("os.Symlink: %v", err)
+	}
+
+	guarded := toolargs.WithAllowedFDs(context.Background(), nil)
+
+	// Unforwarded FDs and symlinks to them must be rejected across all file paths.
+	cases := [][]string{
+		{"screenshot", "https://example.com", "--output", fdPath},
+		{"screenshot", "https://example.com", "--output", "fd-link"},
+		{"screenshot", "s1", "--output", "fd-link"},
+		{"pdf", "https://example.com", "--output", "fd-link"},
+		{"open", "https://example.com", "--load-storage", "fd-link"},
+		{"open", "https://example.com", "--save-storage", "fd-link"},
+		{"open", "https://example.com", "--save-har", "fd-link"},
+		{"record", "s1", "--save", "fd-link"},
+		{"template", "fd-link", "https://example.com"},
+		{"set-input-files", "s1", "input[type=file]", "fd-link"},
+	}
+	for _, argv := range cases {
+		_, runErr := cmd.Run(guarded, &coretool.Execution{
+			Args:   argv,
+			Dir:    execDir,
+			Stdout: io.Discard,
+			Stderr: io.Discard,
+		})
+		if runErr == nil || !strings.Contains(runErr.Error(), "not forwarded") {
+			t.Fatalf("playwright %v err = %v, want unforwarded FD rejection", argv, runErr)
+		}
 	}
 }
 

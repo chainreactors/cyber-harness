@@ -25,13 +25,21 @@ type Base struct {
 func (b *Base) SetWorkDir(dir string) { b.WorkDir = dir }
 func (b *Base) SetProxy(proxy string) { b.Proxy = proxy }
 
-// ExecutionDir returns the directory of one invocation. Command declarations
-// are shared, so WorkDir is only the fallback for executions without one.
-func (b *Base) ExecutionDir(dir string) string {
+// ExecutionDir returns the directory of one invocation, checking the explicit
+// execution directory, then the operation context working directory, and
+// finally the provided fallback directory.
+func ExecutionDir(ctx context.Context, dir, fallback string) string {
 	if dir != "" {
 		return dir
 	}
-	return b.WorkDir
+	return operation.WorkDirFromContext(ctx, fallback)
+}
+
+// ExecutionDir returns the directory of one invocation, checking the explicit
+// execution directory, then the operation context working directory, and
+// finally the command's fallback WorkDir.
+func (b *Base) ExecutionDir(ctx context.Context, dir string) string {
+	return ExecutionDir(ctx, dir, b.WorkDir)
 }
 
 func (b *Base) InitLogger(logger telemetry.Logger) {

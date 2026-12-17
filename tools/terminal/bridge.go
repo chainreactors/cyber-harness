@@ -3,6 +3,7 @@ package terminal
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 const (
@@ -35,31 +37,54 @@ const (
 	bridgeBinDirEnv = "CYBER_CMD_BIN_DIR"
 	bridgeCtxEnv    = "CYBER_CMD_CTX"
 
-	frameReq       byte = 1
-	frameStdin     byte = 2
-	frameStdinEOF  byte = 3
-	frameStdout    byte = 4
-	frameStderr    byte = 5
-	frameCancel    byte = 6
-	frameExit      byte = 7
-	frameStdinPull byte = 8
+	frameReq        byte = 1
+	frameStdin      byte = 2
+	frameStdinEOF   byte = 3
+	frameStdout     byte = 4
+	frameStderr     byte = 5
+	frameCancel     byte = 6
+	frameExit       byte = 7
+	frameStdinPull  byte = 8
+	frameFDs        byte = 9
+	framePipeClosed byte = 10
 
-	bridgeChunkSize    = 32 << 10
-	bridgeMaxFrameSize = 4 << 20
+	bridgeChunkSize       = 32 << 10
+	bridgeStdinWindow     = 256 << 10
+	bridgeMaxFrameSize    = 4 << 20
+	maxBridgeFDs          = 32
+	maxRetainedShimDirs   = 32
+	staleShimDirMinAge    = 10 * time.Minute
+	bridgeHandshakeBudget = 5 * time.Second
 )
 
 var reservedShellNames = map[string]struct{}{
 	"sh": {}, "bash": {}, "dash": {}, "zsh": {}, "fish": {},
-	"cmd": {}, "cmd.exe": {}, "pwsh": {}, "powershell": {},
+	"cmd": {}, "pwsh": {}, "powershell": {},
+}
+
+func isReservedShellName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	lower = strings.TrimSuffix(lower, ".exe")
+	_, reserved := reservedShellNames[lower]
+	return reserved
+}
+
+type fdPatch struct {
+	ArgIndex int    `json:"arg_index"`
+	Prefix   string `json:"prefix,omitempty"`
+	Suffix   string `json:"suffix,omitempty"`
+	FDIndex  int    `json:"fd_index"`
 }
 
 type bridgeRequest struct {
-	Token     string   `json:"token"`
-	Command   string   `json:"command"`
-	Args      []string `json:"args,omitempty"`
-	Dir       string   `json:"dir,omitempty"`
-	Env       []string `json:"env,omitempty"`
-	ContextID string   `json:"context_id,omitempty"`
+	Token     string    `json:"token"`
+	Command   string    `json:"command"`
+	Args      []string  `json:"args,omitempty"`
+	Dir       string    `json:"dir,omitempty"`
+	Env       []string  `json:"env,omitempty"`
+	ContextID string    `json:"context_id,omitempty"`
+	FDCount   int       `json:"fd_count,omitempty"`
+	FDPatches []fdPatch `json:"fd_patches,omitempty"`
 }
 
 // Intercept shim link invocations before main() runs so every host binary
@@ -87,13 +112,22 @@ func (c *frameConn) send(kind byte, payload []byte) error {
 	hdr[0] = kind
 	binary.BigEndian.PutUint32(hdr[1:], uint32(len(payload)))
 	if _, err := c.conn.Write(hdr[:]); err != nil {
+		_ = c.conn.Close()
 		return err
 	}
 	if len(payload) > 0 {
-		_, err := c.conn.Write(payload)
-		return err
+		if _, err := c.conn.Write(payload); err != nil {
+			_ = c.conn.Close()
+			return err
+		}
 	}
 	return nil
+}
+
+func (c *frameConn) sendCredit(credit uint32) error {
+	var buf [4]byte
+	binary.BigEndian.PutUint32(buf[:], credit)
+	return c.send(frameStdinPull, buf[:])
 }
 
 func readFrame(r io.Reader) (byte, []byte, error) {
@@ -131,58 +165,159 @@ func dialBridgeLoopback(addr string) (*net.TCPConn, error) {
 }
 
 func runShimClient(command string) int {
-	conn, err := dialBridgeLoopback(os.Getenv(bridgeAddrEnv))
+	cwd, _ := os.Getwd()
+	args := append([]string(nil), os.Args[1:]...)
+	// Collect shell-provided extra FDs (process substitution) BEFORE dialing the
+	// bridge socket so our own socket FD can never collide with an argv path.
+	fds, patches := collectShimFDs(args)
+
+	conn, err := dialBridge(os.Getenv(bridgeAddrEnv))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cyber command bridge dial: %v\n", err)
 		return 125
 	}
 	defer conn.Close()
 
+	if !supportsFDPassing(conn) {
+		if len(fds) > 0 {
+			fmt.Fprintf(os.Stderr, "cyber command bridge: process substitution requires unix domain socket\n")
+			return 125
+		}
+		fds, patches = nil, nil
+	}
+
 	fc := &frameConn{conn: conn}
-	cwd, _ := os.Getwd()
 	reqBytes, err := json.Marshal(bridgeRequest{
 		Token:     os.Getenv(bridgeTokenEnv),
 		Command:   command,
-		Args:      append([]string(nil), os.Args[1:]...),
+		Args:      args,
 		Dir:       cwd,
 		Env:       os.Environ(),
 		ContextID: os.Getenv(bridgeCtxEnv),
+		FDCount:   len(fds),
+		FDPatches: patches,
 	})
 	if err != nil || fc.send(frameReq, reqBytes) != nil {
 		fmt.Fprintf(os.Stderr, "cyber command bridge request failed\n")
 		return 125
 	}
 
+	reader := bufio.NewReader(conn)
+	// Complete any SCM_RIGHTS handshake synchronously before installing the
+	// signal goroutine so a concurrent frameCancel can never interleave with
+	// the raw 1-byte ancillary payload on the Unix domain socket.
+	if len(fds) > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(bridgeHandshakeBudget))
+		for len(fds) > 0 {
+			kind, payload, rerr := readFrame(reader)
+			if rerr != nil {
+				return 125
+			}
+			switch kind {
+			case frameFDs:
+				if err := sendShimFDs(conn, fds); err != nil {
+					return 125
+				}
+				closeFDs(fds)
+				fds = nil
+			case frameStderr:
+				_, _ = os.Stderr.Write(payload)
+			case frameExit:
+				_ = os.Stderr.Sync()
+				if len(payload) == 1 {
+					return int(payload[0])
+				}
+				return 0
+			default:
+				return 125
+			}
+		}
+		_ = conn.SetReadDeadline(time.Time{})
+	}
+
+	pumper := newShimStdinPumper(fc)
+	defer pumper.Close()
+
+	stopPipeWatch := watchStdoutPipeClose(func() {
+		go func() { _ = fc.send(framePipeClosed, nil) }()
+	})
+	defer stopPipeWatch()
+
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
+	cancelDone := make(chan struct{})
+	defer close(cancelDone)
+	var signalExit atomic.Int32
 	go func() {
-		if _, ok := <-sigCh; ok {
-			_ = fc.send(frameCancel, nil)
+		first, ok := <-sigCh
+		if !ok {
+			return
+		}
+		code := int32(130)
+		grace := 2 * time.Second
+		if first == syscall.SIGTERM {
+			code = 143
+			grace = 300 * time.Millisecond
+		}
+		signalExit.Store(code)
+		pumper.Close()
+		// Bound any in-flight pumper write and dispatch frameCancel off-goroutine
+		// so fc.mu contention can never delay grace escalation or a second signal.
+		_ = conn.SetWriteDeadline(time.Now().Add(grace))
+		go func() { _ = fc.send(frameCancel, []byte{byte(code)}) }()
+		// Let cooperative host commands flush final output and return frameExit.
+		// Escalate to connection close + forced process exit on a second signal
+		// or grace expiry so a blocked os.Stdout.Write on a full downstream pipe
+		// can never leave a zombie shim behind.
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-cancelDone:
+			return
+		case <-sigCh:
 			_ = conn.Close()
+			os.Exit(int(code))
+		case <-timer.C:
+			_ = conn.Close()
+			os.Exit(int(code))
 		}
 	}()
 
-	var stdinOnce sync.Once
-	reader := bufio.NewReader(conn)
 	for {
 		kind, payload, err := readFrame(reader)
 		if err != nil {
+			if code := signalExit.Load(); code != 0 {
+				return int(code)
+			}
 			return 125
 		}
 		switch kind {
 		case frameStdinPull:
-			// Pull stdin only when the host command reads from it, so commands
-			// inside a shell `while read` loop do not steal unread lines.
-			stdinOnce.Do(func() { go streamShimStdin(fc) })
+			credit := int64(bridgeStdinWindow)
+			if len(payload) == 4 {
+				credit = int64(binary.BigEndian.Uint32(payload))
+			}
+			// Pull stdin only when the host command reads from it, paced by
+			// server credit so commands inside `while read` never steal lines
+			// and backpressure never wedges frameCancel.
+			pumper.AddCredit(credit)
 		case frameStdout:
 			if _, werr := os.Stdout.Write(payload); werr != nil {
-				_ = fc.send(frameCancel, nil)
-				return 141
+				pumper.Close()
+				_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+				if isBrokenPipeErr(werr) {
+					_ = fc.send(frameCancel, []byte{141})
+					return 141
+				}
+				_ = fc.send(frameCancel, []byte{1})
+				fmt.Fprintf(os.Stderr, "%s: write stdout: %v\n", command, werr)
+				return 1
 			}
 		case frameStderr:
 			_, _ = os.Stderr.Write(payload)
 		case frameExit:
+			pumper.Close()
 			_ = os.Stdout.Sync()
 			_ = os.Stderr.Sync()
 			if len(payload) == 1 {
@@ -193,51 +328,272 @@ func runShimClient(command string) int {
 	}
 }
 
-func streamShimStdin(fc *frameConn) {
-	if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
-		_ = fc.send(frameStdinEOF, nil)
+type shimStdinPumper struct {
+	fc     *frameConn
+	mu     sync.Mutex
+	cond   *sync.Cond
+	credit int64
+	closed bool
+	once   sync.Once
+}
+
+func newShimStdinPumper(fc *frameConn) *shimStdinPumper {
+	p := &shimStdinPumper{fc: fc}
+	p.cond = sync.NewCond(&p.mu)
+	return p
+}
+
+func (p *shimStdinPumper) AddCredit(n int64) {
+	if n <= 0 {
 		return
 	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.credit += n
+	p.once.Do(func() { go p.run() })
+	p.cond.Signal()
+	p.mu.Unlock()
+}
+
+func (p *shimStdinPumper) Close() {
+	p.mu.Lock()
+	p.closed = true
+	p.cond.Broadcast()
+	p.mu.Unlock()
+}
+
+func (p *shimStdinPumper) run() {
 	buf := make([]byte, bridgeChunkSize)
 	for {
-		n, err := os.Stdin.Read(buf)
-		if n > 0 && fc.send(frameStdin, buf[:n]) != nil {
+		p.mu.Lock()
+		for p.credit <= 0 && !p.closed {
+			p.cond.Wait()
+		}
+		if p.closed {
+			p.mu.Unlock()
 			return
 		}
+		toRead := int64(len(buf))
+		if p.credit < toRead {
+			toRead = p.credit
+		}
+		p.mu.Unlock()
+
+		n, err := os.Stdin.Read(buf[:toRead])
+		if n > 0 {
+			p.mu.Lock()
+			p.credit -= int64(n)
+			closed := p.closed
+			p.mu.Unlock()
+			if closed || p.fc.send(frameStdin, buf[:n]) != nil {
+				return
+			}
+		}
 		if err != nil {
-			_ = fc.send(frameStdinEOF, nil)
+			p.mu.Lock()
+			closed := p.closed
+			p.mu.Unlock()
+			if !closed {
+				_ = p.fc.send(frameStdinEOF, nil)
+			}
 			return
 		}
 	}
+}
+
+// bridgeStdinBuffer is a credit-paced, context-cancelable stdin queue.
+// Push never blocks the server frame reader, guaranteeing prompt frameCancel
+// handling even when a command stops draining stdin while an upstream pipe writes.
+type bridgeStdinBuffer struct {
+	mu          sync.Mutex
+	cond        *sync.Cond
+	chunks      [][]byte
+	buffered    int
+	consumed    int
+	unpulled    bool
+	eof         bool
+	closed      bool
+	err         error
+	requestMore func(credit uint32)
+}
+
+func newBridgeStdinBuffer(requestMore func(credit uint32)) *bridgeStdinBuffer {
+	b := &bridgeStdinBuffer{unpulled: true, requestMore: requestMore}
+	b.cond = sync.NewCond(&b.mu)
+	return b
+}
+
+func (b *bridgeStdinBuffer) Read(p []byte) (int, error) {
+	return b.ReadContext(context.Background(), p)
+}
+
+func (b *bridgeStdinBuffer) ReadContext(ctx context.Context, p []byte) (int, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	b.mu.Lock()
+	if b.unpulled && !b.eof && !b.closed && b.err == nil {
+		b.unpulled = false
+		b.mu.Unlock()
+		b.requestMore(bridgeStdinWindow)
+		b.mu.Lock()
+	}
+	var stop func() bool
+	for len(b.chunks) == 0 {
+		if ctx != nil && ctx.Err() != nil {
+			b.mu.Unlock()
+			if stop != nil {
+				stop()
+			}
+			return 0, ctx.Err()
+		}
+		if b.err != nil {
+			err := b.err
+			b.mu.Unlock()
+			if stop != nil {
+				stop()
+			}
+			return 0, err
+		}
+		if b.eof || b.closed {
+			b.mu.Unlock()
+			if stop != nil {
+				stop()
+			}
+			return 0, io.EOF
+		}
+		if stop == nil && ctx != nil && ctx.Done() != nil {
+			stop = context.AfterFunc(ctx, func() {
+				b.mu.Lock()
+				b.cond.Broadcast()
+				b.mu.Unlock()
+			})
+		}
+		b.cond.Wait()
+	}
+
+	n := copy(p, b.chunks[0])
+	if n == len(b.chunks[0]) {
+		b.chunks[0] = nil
+		b.chunks = b.chunks[1:]
+		if len(b.chunks) == 0 {
+			b.chunks = nil
+		}
+	} else {
+		b.chunks[0] = b.chunks[0][n:]
+	}
+	b.buffered -= n
+	b.consumed += n
+	var credit uint32
+	if b.consumed >= bridgeStdinWindow/2 && !b.eof && !b.closed && b.err == nil {
+		credit = uint32(b.consumed)
+		b.consumed = 0
+	}
+	b.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if credit > 0 {
+		b.requestMore(credit)
+	}
+	return n, nil
+}
+
+func (b *bridgeStdinBuffer) Push(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.eof || b.err != nil {
+		return nil
+	}
+	if b.buffered+len(data) > 2*bridgeStdinWindow {
+		b.err = fmt.Errorf("bridge stdin window exceeded")
+		b.closed = true
+		b.chunks = nil
+		b.buffered = 0
+		b.cond.Broadcast()
+		return b.err
+	}
+	b.chunks = append(b.chunks, data)
+	b.buffered += len(data)
+	b.cond.Broadcast()
+	return nil
+}
+
+func (b *bridgeStdinBuffer) CloseEOF() {
+	b.mu.Lock()
+	b.eof = true
+	b.cond.Broadcast()
+	b.mu.Unlock()
+}
+
+func (b *bridgeStdinBuffer) CloseWithError(err error) {
+	b.mu.Lock()
+	if b.err == nil {
+		if err == nil {
+			err = io.ErrClosedPipe
+		}
+		b.err = err
+	}
+	b.closed = true
+	b.chunks = nil
+	b.buffered = 0
+	b.cond.Broadcast()
+	b.mu.Unlock()
+}
+
+func (b *bridgeStdinBuffer) Close() {
+	b.mu.Lock()
+	b.closed = true
+	b.chunks = nil
+	b.buffered = 0
+	b.cond.Broadcast()
+	b.mu.Unlock()
 }
 
 type bridgeContext struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	execution *coretool.Execution
-	mu        sync.Mutex
-	active    int
-	closed    bool
-	wg        sync.WaitGroup
+	ctx               context.Context
+	cancel            context.CancelFunc
+	execution         *coretool.Execution
+	mu                sync.Mutex
+	active            int
+	live              int
+	closed            bool
+	liveZeroCh        chan struct{}
+	pipeClosedCancels []context.CancelFunc
+	wg                sync.WaitGroup
 }
 
 // CommandBridge exposes in-process CommandRegistry entries to real OS shells
-// and child processes via a loopback TCP server and reusable shim links on PATH.
+// and child processes via a local IPC server and reusable shim links on PATH.
 type CommandBridge struct {
-	workDir  string
-	registry coretool.CommandExecutor
-	exePath  string
-	listener net.Listener
-	addr     string
-	token    string
+	workDir    string
+	regMu      sync.RWMutex
+	registry   coretool.CommandExecutor
+	allow      func(string) bool
+	exePath    string
+	listener   net.Listener
+	cleanupIPC func()
+	addr       string
+	secret     []byte
+	token      string
 
 	ctx       context.Context
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
-	connMu sync.Mutex
-	conns  map[net.Conn]struct{}
+	connMu     sync.Mutex
+	connClosed bool
+	conns      map[net.Conn]struct{}
 
 	ctxMu    sync.RWMutex
 	nextCtx  atomic.Uint64
@@ -249,6 +605,10 @@ type CommandBridge struct {
 }
 
 func NewCommandBridge(workDir string, registry coretool.CommandExecutor) (*CommandBridge, error) {
+	return newCommandBridge(workDir, registry, nil)
+}
+
+func newCommandBridge(workDir string, registry coretool.CommandExecutor, allow func(string) bool) (*CommandBridge, error) {
 	if registry == nil {
 		return nil, fmt.Errorf("command bridge requires a registry")
 	}
@@ -259,27 +619,85 @@ func NewCommandBridge(workDir string, registry coretool.CommandExecutor) (*Comma
 	if exePath, err = filepath.Abs(exePath); err != nil {
 		return nil, fmt.Errorf("resolve executable path: %w", err)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, addr, cleanupIPC, err := listenBridge()
 	if err != nil {
 		return nil, fmt.Errorf("listen command bridge: %w", err)
 	}
 
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &CommandBridge{
-		workDir:  workDir,
-		registry: registry,
-		exePath:  exePath,
-		listener: listener,
-		addr:     listener.Addr().String(),
-		token:    randomHex(16),
-		ctx:      ctx,
-		cancel:   cancel,
-		conns:    make(map[net.Conn]struct{}),
-		contexts: make(map[string]*bridgeContext),
+		workDir:    workDir,
+		registry:   registry,
+		allow:      allow,
+		exePath:    exePath,
+		listener:   listener,
+		cleanupIPC: cleanupIPC,
+		addr:       addr,
+		secret:     secret,
+		ctx:        ctx,
+		cancel:     cancel,
+		conns:      make(map[net.Conn]struct{}),
+		contexts:   make(map[string]*bridgeContext),
 	}
+	b.token = b.contextToken("")
 	b.wg.Add(1)
 	go b.serve()
 	return b, nil
+}
+
+// contextToken derives a per-context HMAC authentication token so a shim inside
+// a managed execution cannot clear CYBER_CMD_CTX to downgrade to the unscoped
+// bridge context or forge another concurrent execution's context ID.
+func (b *CommandBridge) contextToken(ctxID string) string {
+	mac := hmac.New(sha256.New, b.secret)
+	if ctxID == "" {
+		_, _ = io.WriteString(mac, "unscoped")
+	} else {
+		_, _ = io.WriteString(mac, "ctx:")
+		_, _ = io.WriteString(mac, ctxID)
+	}
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// SetRegistry swaps the backing CommandExecutor on an existing bridge.
+func (b *CommandBridge) SetRegistry(registry coretool.CommandExecutor) {
+	if b == nil {
+		return
+	}
+	b.regMu.Lock()
+	b.registry = registry
+	b.regMu.Unlock()
+}
+
+func (b *CommandBridge) currentRegistry() coretool.CommandExecutor {
+	b.regMu.RLock()
+	defer b.regMu.RUnlock()
+	return b.registry
+}
+
+func (b *CommandBridge) resolveAllowedCommand(reg coretool.CommandExecutor, name string) (string, bool) {
+	if reg == nil || isReservedShellName(name) {
+		return "", false
+	}
+	if reg.Has(name) {
+		if b.allow != nil && !b.allow(name) {
+			return "", false
+		}
+		return name, true
+	}
+	if runtime.GOOS == "windows" {
+		for _, registered := range reg.Names() {
+			if strings.EqualFold(registered, name) {
+				if isReservedShellName(registered) || (b.allow != nil && !b.allow(registered)) {
+					return "", false
+				}
+				return registered, true
+			}
+		}
+	}
+	return "", false
 }
 
 // Sync ensures the reusable shim directory on disk matches names.
@@ -293,11 +711,22 @@ func (b *CommandBridge) Sync(names []string) (string, error) {
 	b.syncMu.Lock()
 	defer b.syncMu.Unlock()
 	if b.binDir != "" && b.syncedKey == key {
-		return b.binDir, nil
+		if shimsPresent(b.binDir, filtered) {
+			now := time.Now()
+			_ = os.Chtimes(b.binDir, now, now)
+			return b.binDir, nil
+		}
+		// Directory or links were cleaned externally (e.g. tmp reaper); recreate below.
+		b.binDir = ""
+		b.syncedKey = ""
 	}
 
-	dir := filepath.Join(persistentShimBase(b.workDir, b.exePath), key)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	base, err := ensureShimBase(b.workDir, b.exePath)
+	if err != nil {
+		return "", fmt.Errorf("create shim base dir: %w", err)
+	}
+	dir := filepath.Join(base, key)
+	if err := ensureSecureDir(dir); err != nil {
 		return "", fmt.Errorf("create shim dir: %w", err)
 	}
 	for _, name := range filtered {
@@ -305,6 +734,9 @@ func (b *CommandBridge) Sync(names []string) (string, error) {
 			return "", fmt.Errorf("link shim %s: %w", name, err)
 		}
 	}
+	now := time.Now()
+	_ = os.Chtimes(dir, now, now)
+	pruneShimDirs(base, key)
 	b.binDir = dir
 	b.syncedKey = key
 	return dir, nil
@@ -321,7 +753,8 @@ func (b *CommandBridge) BinDir() string {
 }
 
 // RegisterContext binds one managed shell execution so shim calls inherit its
-// context, hooks, session ID, and egress route.
+// context, hooks, session ID, and egress route. Callers must pair every
+// RegisterContext with DrainContext.
 func (b *CommandBridge) RegisterContext(ctx context.Context, execution *coretool.Execution) string {
 	if b == nil || ctx == nil {
 		return ""
@@ -332,18 +765,18 @@ func (b *CommandBridge) RegisterContext(ctx context.Context, execution *coretool
 	b.ctxMu.Lock()
 	b.contexts[id] = entry
 	b.ctxMu.Unlock()
-	context.AfterFunc(ctx, func() {
-		cancel()
-		b.ctxMu.Lock()
-		delete(b.contexts, id)
-		b.ctxMu.Unlock()
-	})
 	return id
 }
 
-// DrainContext closes admission for id, allows in-flight pipeline stages to
-// finish briefly, then cancels and waits for any abandoned background commands.
-func (b *CommandBridge) DrainContext(id string) bool {
+// DrainContext closes admission for id, waits briefly for any still-live shim
+// to settle (e.g. a broken-pipe FIN racing shell exit), cancels genuinely
+// abandoned live commands via onAbandoned, and waits for all in-flight host
+// commands to finish unwinding before returning.
+// Returns true only when commands were still live and abandoned by an
+// uncanceled shell exit; commands already canceled by their own shim (such as
+// a broken-pipe upstream stage finishing cleanup) wait cleanly without
+// reporting abandonment.
+func (b *CommandBridge) DrainContext(id string, onAbandoned func()) bool {
 	if b == nil || id == "" {
 		return false
 	}
@@ -357,7 +790,17 @@ func (b *CommandBridge) DrainContext(id string) bool {
 	entry.mu.Lock()
 	entry.closed = true
 	active := entry.active
+	pipeClosed := entry.pipeClosedCancels
+	entry.pipeClosedCancels = nil
+	var liveZeroCh chan struct{}
+	if entry.live > 0 {
+		liveZeroCh = make(chan struct{})
+		entry.liveZeroCh = liveZeroCh
+	}
 	entry.mu.Unlock()
+	for _, cancelFn := range pipeClosed {
+		cancelFn()
+	}
 	if active == 0 {
 		entry.cancel()
 		return false
@@ -367,18 +810,58 @@ func (b *CommandBridge) DrainContext(id string) bool {
 		entry.wg.Wait()
 		close(done)
 	}()
+	// Parent cancellation/timeout: skip the grace period, cancel and wait for
+	// all in-flight host commands to unwind before reporting completion.
+	if entry.ctx.Err() != nil {
+		entry.cancel()
+		if onAbandoned != nil {
+			onAbandoned()
+		}
+		<-done
+		return false
+	}
+	if liveZeroCh != nil {
+		timer := time.NewTimer(100 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-done:
+			entry.cancel()
+			return false
+		case <-liveZeroCh:
+			// Every active host command already settled (completed or received
+			// shim cancel/disconnect); wait for post-cancellation cleanup below.
+		case <-entry.ctx.Done():
+			entry.cancel()
+			if onAbandoned != nil {
+				onAbandoned()
+			}
+			<-done
+			return false
+		case <-timer.C:
+			entry.cancel()
+			if onAbandoned != nil {
+				onAbandoned()
+			}
+			<-done
+			return true
+		}
+	}
 	select {
 	case <-done:
+	case <-entry.ctx.Done():
 		entry.cancel()
-		return false
-	case <-time.After(50 * time.Millisecond):
-		entry.cancel()
+		if onAbandoned != nil {
+			onAbandoned()
+		}
 		<-done
-		return true
 	}
+	entry.cancel()
+	return false
 }
 
 // Env prepends the shim directory to PATH and injects bridge IPC variables.
+// When ctxID is empty, CYBER_CMD_CTX is explicitly set to "" so EnvInherit
+// overrides any ambient context ID from an enclosing host process.
 func (b *CommandBridge) Env(base []string, ctxID string) []string {
 	if b == nil {
 		return base
@@ -386,21 +869,21 @@ func (b *CommandBridge) Env(base []string, ctxID string) []string {
 	binDir := b.BinDir()
 	overrides := []string{
 		bridgeAddrEnv + "=" + b.addr,
-		bridgeTokenEnv + "=" + b.token,
+		bridgeTokenEnv + "=" + b.contextToken(ctxID),
 		bridgeBinDirEnv + "=" + binDir,
-	}
-	if ctxID != "" {
-		overrides = append(overrides, bridgeCtxEnv+"="+ctxID)
+		bridgeCtxEnv + "=" + ctxID,
 	}
 	merged := mergeEnv(base, overrides)
-	if ctxID == "" {
-		merged = deleteEnv(merged, bridgeCtxEnv)
-	}
 	if binDir != "" {
 		merged = prependPathEnv(merged, binDir)
 	}
-	// Avoid Go's -race runtime 1s default atexit sleep on short-lived shim exits.
-	if gorace := lookupEnvValue(merged, "GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+	// Avoid Go's -race runtime 1s default atexit sleep on short-lived shim exits
+	// while preserving any caller- or host-configured GORACE options.
+	gorace := lookupEnvValue(merged, "GORACE")
+	if gorace == "" {
+		gorace = os.Getenv("GORACE")
+	}
+	if !strings.Contains(gorace, "atexit_sleep_ms") {
 		val := "atexit_sleep_ms=0"
 		if gorace != "" {
 			val = gorace + " " + val
@@ -410,16 +893,29 @@ func (b *CommandBridge) Env(base []string, ctxID string) []string {
 	return merged
 }
 
-// Close shuts down the loopback server and active connections while leaving the
-// reusable shim directory on disk.
+// Close shuts down the bridge server, cancels active contexts, and closes
+// active connections while leaving the reusable shim directory on disk.
 func (b *CommandBridge) Close() {
 	if b == nil {
 		return
 	}
 	b.closeOnce.Do(func() {
 		b.cancel()
+		b.ctxMu.Lock()
+		for id, entry := range b.contexts {
+			entry.mu.Lock()
+			entry.closed = true
+			entry.mu.Unlock()
+			entry.cancel()
+			delete(b.contexts, id)
+		}
+		b.ctxMu.Unlock()
 		_ = b.listener.Close()
+		if b.cleanupIPC != nil {
+			b.cleanupIPC()
+		}
 		b.connMu.Lock()
+		b.connClosed = true
 		for conn := range b.conns {
 			_ = conn.Close()
 		}
@@ -436,9 +932,14 @@ func (b *CommandBridge) serve() {
 			return
 		}
 		b.connMu.Lock()
+		if b.connClosed {
+			b.connMu.Unlock()
+			_ = conn.Close()
+			return
+		}
 		b.conns[conn] = struct{}{}
-		b.connMu.Unlock()
 		b.wg.Add(1)
+		b.connMu.Unlock()
 		go func(c net.Conn) {
 			defer b.wg.Done()
 			defer func() {
@@ -452,40 +953,86 @@ func (b *CommandBridge) serve() {
 	}
 }
 
-func (b *CommandBridge) acquireContext(id string) (context.Context, *coretool.Execution, func(), bool) {
+func (b *CommandBridge) acquireContext(id string) (context.Context, *coretool.Execution, func(), func(context.CancelFunc), func(), bool) {
 	if id == "" {
-		return b.ctx, nil, func() {}, true
+		if b.ctx.Err() != nil {
+			return nil, nil, nil, nil, nil, false
+		}
+		return b.ctx, nil, func() {}, func(context.CancelFunc) {}, func() {}, true
 	}
 	b.ctxMu.RLock()
 	entry := b.contexts[id]
 	b.ctxMu.RUnlock()
+	// A non-empty ContextID that is no longer registered was already drained or
+	// canceled; reject it instead of falling back to the unscoped bridge context.
 	if entry == nil {
-		return b.ctx, nil, func() {}, true
+		return nil, nil, nil, nil, nil, false
 	}
 	entry.mu.Lock()
-	if entry.closed {
+	if entry.closed || entry.ctx.Err() != nil {
 		entry.mu.Unlock()
-		return nil, nil, nil, false
+		return nil, nil, nil, nil, nil, false
 	}
 	entry.active++
+	entry.live++
 	entry.wg.Add(1)
 	entry.mu.Unlock()
-	return entry.ctx, entry.execution, func() {
-		entry.mu.Lock()
-		entry.active--
-		entry.mu.Unlock()
-		entry.wg.Done()
-	}, true
+	var settleOnce sync.Once
+	markSettled := func() {
+		settleOnce.Do(func() {
+			entry.mu.Lock()
+			entry.live--
+			if entry.closed && entry.live == 0 && entry.liveZeroCh != nil {
+				close(entry.liveZeroCh)
+			}
+			entry.mu.Unlock()
+		})
+	}
+	var pipeCloseOnce sync.Once
+	markPipeClosed := func(cancelFn context.CancelFunc) {
+		pipeCloseOnce.Do(func() {
+			markSettled()
+			if cancelFn == nil {
+				return
+			}
+			entry.mu.Lock()
+			closed := entry.closed
+			if !closed {
+				entry.pipeClosedCancels = append(entry.pipeClosedCancels, cancelFn)
+			}
+			entry.mu.Unlock()
+			if closed {
+				cancelFn()
+			}
+		})
+	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			markSettled()
+			entry.mu.Lock()
+			entry.active--
+			entry.mu.Unlock()
+			entry.wg.Done()
+		})
+	}
+	return entry.ctx, entry.execution, markSettled, markPipeClosed, release, true
 }
 
 func (b *CommandBridge) handle(conn net.Conn) {
-	reader := bufio.NewReader(conn)
-	kind, payload, err := readFrame(reader)
+	// Read frameReq directly from conn (no bufio read-ahead) so optional
+	// SCM_RIGHTS ancillary data on Unix domain sockets stays aligned.
+	_ = conn.SetReadDeadline(time.Now().Add(bridgeHandshakeBudget))
+	kind, payload, err := readFrame(conn)
 	if err != nil || kind != frameReq {
 		return
 	}
 	var req bridgeRequest
-	if err := json.Unmarshal(payload, &req); err != nil || subtle.ConstantTimeCompare([]byte(req.Token), []byte(b.token)) != 1 {
+	if err := json.Unmarshal(payload, &req); err != nil {
+		return
+	}
+	expectedToken := b.contextToken(req.ContextID)
+	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(expectedToken)) != 1 {
 		return
 	}
 
@@ -497,35 +1044,103 @@ func (b *CommandBridge) handle(conn net.Conn) {
 		return
 	}
 
-	baseCtx, parentExec, releaseCtx, admitted := b.acquireContext(req.ContextID)
+	baseCtx, parentExec, markSettled, markPipeClosed, releaseCtx, admitted := b.acquireContext(req.ContextID)
 	if !admitted {
 		_ = fc.send(frameExit, []byte{130})
 		halfCloseConn(conn, nil)
 		return
 	}
 	defer releaseCtx()
-	callCtx, cancel := context.WithCancel(baseCtx)
+
+	var hostFDs []int
+	var closeFDsOnce sync.Once
+	closeHostFDs := func() {
+		closeFDsOnce.Do(func() {
+			closeFDs(hostFDs)
+		})
+	}
+	defer closeHostFDs()
+
+	if req.FDCount > 0 {
+		if !supportsFDPassing(conn) {
+			_ = fc.send(frameStderr, []byte("process substitution requires unix domain socket\n"))
+			_ = fc.send(frameExit, []byte{125})
+			halfCloseConn(conn, nil)
+			return
+		}
+		if req.FDCount > maxBridgeFDs {
+			_ = fc.send(frameStderr, []byte("too many forwarded file descriptors\n"))
+			_ = fc.send(frameExit, []byte{126})
+			halfCloseConn(conn, nil)
+			return
+		}
+		if err := fc.send(frameFDs, nil); err != nil {
+			return
+		}
+		var fdErr error
+		hostFDs, fdErr = recvShimFDs(conn, req.FDCount)
+		if fdErr != nil {
+			_ = fc.send(frameStderr, []byte("failed to receive process substitution fd\n"))
+			_ = fc.send(frameExit, []byte{125})
+			halfCloseConn(conn, nil)
+			return
+		}
+		req.Args = applyFDPatches(req.Args, req.FDPatches, hostFDs)
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	callCtx, cancel := context.WithCancel(toolargs.WithAllowedFDs(baseCtx, hostFDs))
 	defer cancel()
 
-	pr, pw := io.Pipe()
+	stdinBuf := newBridgeStdinBuffer(func(credit uint32) { _ = fc.sendCredit(credit) })
+	defer stdinBuf.Close()
+	stopCancel := context.AfterFunc(callCtx, func() {
+		stdinBuf.CloseWithError(callCtx.Err())
+		// Bound any stdout/stderr write stalled on a full socket buffer so the
+		// host command observes cancellation promptly instead of deadlocking
+		// DrainContext. Use a short budget on parent/timeout cancellation and a
+		// longer grace for cooperative shim SIGINT (frameCancel).
+		grace := 150 * time.Millisecond
+		if baseCtx.Err() == nil {
+			grace = 1500 * time.Millisecond
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(grace))
+	})
+	defer stopCancel()
+
+	var cancelExitCode atomic.Int32
+	reader := bufio.NewReader(conn)
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
-		defer pw.Close()
+		defer stdinBuf.CloseEOF()
 		for {
 			k, data, rerr := readFrame(reader)
 			if rerr != nil {
+				markSettled()
 				cancel()
 				return
 			}
 			switch k {
 			case frameStdin:
-				_, _ = pw.Write(data)
+				if err := stdinBuf.Push(data); err != nil {
+					markSettled()
+					cancel()
+					return
+				}
 			case frameStdinEOF:
-				_ = pw.Close()
+				stdinBuf.CloseEOF()
 			case frameCancel:
+				if len(data) == 1 && data[0] != 0 {
+					cancelExitCode.Store(int32(data[0]))
+				}
+				markSettled()
 				cancel()
-				return
+				stdinBuf.CloseWithError(context.Canceled)
+				// Keep reading until peer EOF so halfCloseConn waits for the shim
+				// to receive any final output and frameExit cleanly.
+			case framePipeClosed:
+				markPipeClosed(cancel)
 			}
 		}
 	}()
@@ -535,15 +1150,17 @@ func (b *CommandBridge) handle(conn net.Conn) {
 		sessionID, _ = parentExec.WaitID(callCtx)
 	}
 	dir := req.Dir
+	if dir == "" && parentExec != nil {
+		dir = parentExec.Dir
+	}
 	if dir == "" {
 		dir = b.workDir
 	}
 	stdout := &bridgeStreamWriter{fc: fc, kind: frameStdout}
 	stderr := &bridgeStreamWriter{fc: fc, kind: frameStderr}
-	stdin := &lazyStdinReader{pull: func() { _ = fc.send(frameStdinPull, nil) }, r: pr}
 	child := &coretool.Execution{
 		ID: sessionID, Dir: dir, Env: req.Env, EnvComplete: true,
-		Stdin: stdin, Stdout: stdout, Stderr: stderr,
+		Stdin: stdinBuf, Stdout: stdout, Stderr: stderr,
 	}
 	if parentExec != nil {
 		child.Route = parentExec.Route
@@ -551,37 +1168,42 @@ func (b *CommandBridge) handle(conn net.Conn) {
 	}
 
 	var runErr error
-	if b.registry != nil && b.registry.Has(req.Command) {
-		_, runErr = b.registry.Run(callCtx, append([]string{req.Command}, req.Args...), child)
+	reg := b.currentRegistry()
+	if resolvedCmd, ok := b.resolveAllowedCommand(reg, req.Command); ok {
+		_, runErr = reg.Run(callCtx, append([]string{resolvedCmd}, req.Args...), child)
 	} else {
 		runErr = fmt.Errorf("%s: %w", req.Command, exec.ErrNotFound)
 	}
-	_ = pr.Close()
+	markSettled()
+	closeHostFDs()
+	stdinBuf.Close()
+	stopCancel()
 
-	_ = fc.send(frameExit, []byte{byte(bridgeExitCode(runErr, callCtx, stderr))})
+	if callCtx.Err() != nil {
+		_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	} else {
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	}
+	_ = fc.send(frameExit, []byte{byte(bridgeExitCode(runErr, callCtx, int(cancelExitCode.Load()), stderr))})
 	halfCloseConn(conn, readDone)
 }
 
+type closeWriter interface {
+	CloseWrite() error
+}
+
 func halfCloseConn(conn net.Conn, readDone <-chan struct{}) {
-	// Send TCP FIN so Windows Winsock lets the shim drain stdout+exit before close.
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.CloseWrite()
-		_ = tc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	// Half-close write side so the shim drains stdout+exit cleanly before close
+	// (critical on Windows Winsock and clean on Unix domain sockets).
+	if cw, ok := conn.(closeWriter); ok {
+		_ = cw.CloseWrite()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		if readDone != nil {
 			<-readDone
+		} else {
+			_, _ = io.Copy(io.Discard, conn)
 		}
 	}
-}
-
-type lazyStdinReader struct {
-	once sync.Once
-	pull func()
-	r    io.Reader
-}
-
-func (l *lazyStdinReader) Read(p []byte) (int, error) {
-	l.once.Do(l.pull)
-	return l.r.Read(p)
 }
 
 type bridgeStreamWriter struct {
@@ -602,7 +1224,7 @@ func (w *bridgeStreamWriter) Write(data []byte) (int, error) {
 	return total, nil
 }
 
-func bridgeExitCode(err error, ctx context.Context, stderr io.Writer) int {
+func bridgeExitCode(err error, ctx context.Context, cancelCode int, stderr io.Writer) int {
 	if err == nil {
 		return 0
 	}
@@ -618,7 +1240,10 @@ func bridgeExitCode(err error, ctx context.Context, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, err)
 		return 127
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() != nil) {
+	if ctx != nil && ctx.Err() != nil {
+		if cancelCode > 0 {
+			return clampExitCode(cancelCode)
+		}
 		return 130
 	}
 	_, _ = fmt.Fprintln(stderr, err)
@@ -640,7 +1265,7 @@ func filterBridgeCommandNames(names []string) []string {
 		if !validBridgeCommandName(name) {
 			continue
 		}
-		if _, reserved := reservedShellNames[strings.ToLower(name)]; reserved {
+		if isReservedShellName(name) {
 			continue
 		}
 		key := envKey(name)
@@ -686,13 +1311,6 @@ func isEphemeralTestBinary(exePath string) bool {
 	return strings.Contains(lower, "/go-build") || strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe")
 }
 
-func userCacheOrTemp() string {
-	if dir, err := os.UserCacheDir(); err == nil && dir != "" {
-		return dir
-	}
-	return os.TempDir()
-}
-
 func randomHex(nBytes int) string {
 	b := make([]byte, nBytes)
 	_, _ = rand.Read(b)
@@ -727,18 +1345,6 @@ func mergeEnv(base, overrides []string) []string {
 	return out
 }
 
-func deleteEnv(env []string, key string) []string {
-	target := envKey(key)
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
-		if k, _, ok := strings.Cut(kv, "="); ok && envKey(k) == target {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
-}
-
 func lookupEnvValue(env []string, key string) string {
 	target := envKey(key)
 	for i := len(env) - 1; i >= 0; i-- {
@@ -754,9 +1360,10 @@ func prependPathEnv(env []string, dir string) []string {
 		return env
 	}
 	sep := string(os.PathListSeparator)
+	pathKey := envKey("PATH")
 	for i, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
-		if !ok || !strings.EqualFold(k, "PATH") {
+		if !ok || envKey(k) != pathKey {
 			continue
 		}
 		if v == dir || strings.HasPrefix(v, dir+sep) {
@@ -769,8 +1376,75 @@ func prependPathEnv(env []string, dir string) []string {
 		}
 		return env
 	}
-	if current := os.Getenv("PATH"); current != "" {
-		return append(env, "PATH="+dir+sep+current)
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok && envKey(k) == pathKey {
+			if v != "" {
+				return append(env, k+"="+dir+sep+v)
+			}
+			return append(env, k+"="+dir)
+		}
 	}
 	return append(env, "PATH="+dir)
+}
+
+func shimsPresent(dir string, names []string) bool {
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	for _, name := range names {
+		if _, err := os.Lstat(filepath.Join(dir, shimFileName(name))); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func sameFilePath(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(ai, bi)
+}
+
+func pruneOldDirs(base, keepKey string, removeIf func(dir string) bool) {
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	type dirEntry struct {
+		path  string
+		mtime time.Time
+	}
+	var kept []dirEntry
+	for _, entry := range entries {
+		if !entry.IsDir() || entry.Name() == keepKey {
+			continue
+		}
+		full := filepath.Join(base, entry.Name())
+		if removeIf != nil && removeIf(full) {
+			_ = os.RemoveAll(full)
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		kept = append(kept, dirEntry{path: full, mtime: info.ModTime()})
+	}
+	if len(kept) <= maxRetainedShimDirs-1 {
+		return
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].mtime.After(kept[j].mtime) })
+	now := time.Now()
+	for _, stale := range kept[maxRetainedShimDirs-1:] {
+		if now.Sub(stale.mtime) >= staleShimDirMinAge {
+			_ = os.RemoveAll(stale.path)
+		}
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/chainreactors/cyber/tools/headless"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/input"
 	"github.com/go-rod/rod/lib/proto"
@@ -290,7 +291,10 @@ func (c *Command) execSessionScreenshot(ctx context.Context, args []string) (str
 	if output == "" {
 		output = fmt.Sprintf("screenshot_%d.png", time.Now().Unix())
 	}
-	outPath := resolvePath(c.workDir, output)
+	outPath := c.resolveExecPath(ctx, output)
+	if err := toolargs.ValidateOutputPath(ctx, outPath); err != nil {
+		return "", fmt.Errorf("playwright screenshot: %w", err)
+	}
 
 	return sess.withPage(ctx, func(page *rod.Page) (string, error) {
 		var data []byte
@@ -315,7 +319,7 @@ func (c *Command) execSessionScreenshot(ctx context.Context, args []string) (str
 			return "", fmt.Errorf("playwright screenshot: capture: %w", err)
 		}
 
-		if err := writeFile(outPath, data); err != nil {
+		if err := writeFile(ctx, outPath, data); err != nil {
 			return "", fmt.Errorf("playwright screenshot: write: %w", err)
 		}
 
@@ -742,7 +746,10 @@ func (c *Command) execSetInputFiles(ctx context.Context, args []string) (string,
 
 	resolved := make([]string, len(paths))
 	for i, p := range paths {
-		resolved[i] = resolvePath(c.workDir, p)
+		resolved[i] = c.resolveExecPath(ctx, p)
+		if err := toolargs.ValidateNonStreamPath(ctx, resolved[i]); err != nil {
+			return "", fmt.Errorf("playwright set-input-files: file %q: %w", resolved[i], err)
+		}
 		if _, err := os.Stat(resolved[i]); err != nil {
 			return "", fmt.Errorf("playwright set-input-files: file %q: %w", resolved[i], err)
 		}

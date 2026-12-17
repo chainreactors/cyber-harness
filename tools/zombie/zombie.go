@@ -66,8 +66,24 @@ func (c *Command) QuickReference() string {
 
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("zombie", &err)
-	args := execution.Args
-	args = toolargs.ResolveRelativePaths(args, zombieFileFlags, c.WorkDir)
+	args := toolargs.ExpandGoFlagsShortArgs(execution.Args, zombieBoolShortFlags, zombieValueFlags, nil)
+	workDir := c.ExecutionDir(ctx, execution.Dir)
+	args = toolargs.ResolveRelativePaths(args, zombieFileFlags, zombieValueFlags, workDir)
+	args = toolargs.ResolveRelativeExistingPaths(args, zombieExistingFileFlags, zombieValueFlags, workDir)
+	if !toolargs.HasHelpFlag(args, zombieValueFlags) {
+		mat, matErr := toolargs.MaterializeStreamFlags(ctx, args, zombieStreamFlags, zombieValueFlags, execution.Stdin)
+		if matErr != nil {
+			return nil, fmt.Errorf("zombie: %w", matErr)
+		}
+		defer mat.Cleanup()
+		args = mat.Args
+		if err := toolargs.ValidateFileFlags(ctx, args, zombieNonStreamFileFlags, zombieValueFlags); err != nil {
+			return nil, fmt.Errorf("zombie: %w", err)
+		}
+		if mat.AllTargetsEmpty() && !hasExplicitZombieInput(args) {
+			return nil, nil
+		}
+	}
 	args = ensureOutputDrain(args)
 	egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
 	proxyDial, err := proxyDialFor(egress.ProxyURL)
@@ -75,7 +91,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		return nil, err
 	}
 	var buf bytes.Buffer
-	if toolargs.BoolFlagEnabled(args, "--debug") {
+	if toolargs.BoolFlagEnabledWith(args, map[string]bool{"--debug": true}, zombieValueFlags) {
 		restoreDebug := telemetry.ActivateDebug(c.Logger)
 		defer restoreDebug()
 		c.Logger.Debugf("zombie debug enabled")
@@ -117,15 +133,66 @@ func proxyDialFor(proxyURL string) (zombiepkg.DialFunc, error) {
 // while workers always publish to the result channel. Supply the null device
 // for normal stdout-only runs so successful and failed attempts cannot deadlock.
 func ensureOutputDrain(args []string) []string {
-	if toolargs.HasFlag(args, "-f") || toolargs.HasFlag(args, "--file") {
+	if toolargs.HasAnyFlag(args, zombieOutputFlags, zombieValueFlags) {
 		return args
 	}
-	return append(append([]string(nil), args...), "--file", os.DevNull)
+	return toolargs.InsertBeforeDoubleDash(args, "--file", os.DevNull)
+}
+
+func hasExplicitZombieInput(args []string) bool {
+	return toolargs.HasAnyFlag(args, zombieExplicitInputFlags, zombieValueFlags)
+}
+
+var (
+	zombieBoolShortFlags = toolargs.GoFlagsBoolShortFlags(&zombiecore.Option{})
+	zombieValueFlags     = toolargs.GoFlagsValueFlags(&zombiecore.Option{})
+)
+
+var zombieOutputFlags = map[string]bool{
+	"-f": true, "--file": true,
+}
+
+var zombieNonStreamFileFlags = map[string]bool{
+	"-f": true, "--file": true,
+}
+
+var zombieExplicitInputFlags = map[string]bool{
+	"-i": true, "--ip": true,
+	"-I": true, "--IP": true,
+	"-c": true, "--cidr": true,
+	"-j": true, "--json": true,
+	"-g": true, "--gogo": true,
+	"-l": true, "--list": true,
+	"--version": true,
+}
+
+var zombieStreamFlags = map[string]toolargs.StreamFlagSpec{
+	"-I":         {Mode: toolargs.StreamFlagLines, Target: true},
+	"--IP":       {Mode: toolargs.StreamFlagLines, Target: true},
+	"-j":         {Mode: toolargs.StreamFlagBytes, Target: true},
+	"--json":     {Mode: toolargs.StreamFlagBytes, Target: true},
+	"-g":         {Mode: toolargs.StreamFlagBytes, Target: true},
+	"--gogo":     {Mode: toolargs.StreamFlagBytes, Target: true},
+	"-U":         {Mode: toolargs.StreamFlagLines},
+	"--USER":     {Mode: toolargs.StreamFlagLines},
+	"-P":         {Mode: toolargs.StreamFlagLines},
+	"--PWD":      {Mode: toolargs.StreamFlagLines},
+	"-A":         {Mode: toolargs.StreamFlagLines},
+	"--AUTH":     {Mode: toolargs.StreamFlagLines},
+	"-d":         {Mode: toolargs.StreamFlagLines},
+	"--dict":     {Mode: toolargs.StreamFlagLines},
+	"--userrule": {Mode: toolargs.StreamFlagBytes},
+	"--pwdrule":  {Mode: toolargs.StreamFlagBytes},
 }
 
 var zombieFileFlags = map[string]bool{
 	"-I": true, "--IP": true, "-U": true, "--USER": true,
 	"-P": true, "--PWD": true, "-A": true, "--AUTH": true,
+	"-d": true, "--dict": true,
 	"-j": true, "--json": true, "-g": true, "--gogo": true,
 	"-f": true, "--file": true,
+}
+
+var zombieExistingFileFlags = map[string]bool{
+	"--userrule": true, "--pwdrule": true,
 }

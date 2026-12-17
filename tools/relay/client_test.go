@@ -16,6 +16,7 @@ import (
 	"time"
 
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 const testKey = "cr_sub_test"
@@ -299,5 +300,52 @@ func TestCommandHelpComesFromTheSpec(t *testing.T) {
 	}
 	if len(calls()) != 0 {
 		t.Fatal("help called the relay")
+	}
+}
+
+func TestRelayCommandStdinAndFDAllowlist(t *testing.T) {
+	client, calls := fakeRelay(t, nil)
+	cmd := NewCommand(client)
+
+	// 1. --body @- reads JSON body from execution.Stdin.
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"acquire-proxy", "--body", "@-"},
+		Dir:    t.TempDir(),
+		Stdin:  strings.NewReader(`{"region":"global","country":"JP"}`),
+		Stdout: &out,
+	}); err != nil {
+		t.Fatalf("relay --body @- failed: %v", err)
+	}
+	gotCalls := calls()
+	if len(gotCalls) != 1 || gotCalls[0].body["country"] != "JP" {
+		t.Fatalf("relay --body @- calls = %+v", gotCalls)
+	}
+
+	// 2. Unforwarded /dev/fd/N on @path is rejected before contacting the server.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
+	restrictedCtx := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, args := range [][]string{
+		{"acquire-proxy", "--body", "@" + fdPath},
+		{"solve-captcha", "image_text", "--image", "@" + fdPath},
+	} {
+		out.Reset()
+		_, runErr := cmd.Run(restrictedCtx, &coretool.Execution{
+			Args:   args,
+			Dir:    t.TempDir(),
+			Stdout: &out,
+		})
+		if runErr == nil || !strings.Contains(runErr.Error(), "not forwarded") {
+			t.Fatalf("relay %v err = %v, want unforwarded FD error", args, runErr)
+		}
+	}
+	if len(calls()) != 1 {
+		t.Fatalf("unforwarded FD calls reached relay server: %d", len(calls()))
 	}
 }

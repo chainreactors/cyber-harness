@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/chainreactors/cyber/core/operation"
 	"github.com/chainreactors/cyber/tools/headless"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
 	"github.com/go-rod/stealth"
@@ -241,6 +241,28 @@ func (c *Command) execOpen(ctx context.Context, args []string) (string, error) {
 		return "", err
 	}
 
+	var initialState *storageState
+	if o.loadStoragePath != "" {
+		o.loadStoragePath = c.resolveExecPath(ctx, o.loadStoragePath)
+		state, loadErr := readStorageState(ctx, o.loadStoragePath)
+		if loadErr != nil {
+			return "", fmt.Errorf("playwright open: load-storage: %w", loadErr)
+		}
+		initialState = state
+	}
+	if o.saveStoragePath != "" {
+		o.saveStoragePath = c.resolveExecPath(ctx, o.saveStoragePath)
+		if valErr := toolargs.ValidateOutputPath(ctx, o.saveStoragePath); valErr != nil {
+			return "", fmt.Errorf("playwright open: save-storage: %w", valErr)
+		}
+	}
+	if o.saveHARPath != "" {
+		o.saveHARPath = c.resolveExecPath(ctx, o.saveHARPath)
+		if valErr := toolargs.ValidateOutputPath(ctx, o.saveHARPath); valErr != nil {
+			return "", fmt.Errorf("playwright open: save-har: %w", valErr)
+		}
+	}
+
 	c.openMu.Lock()
 	defer c.openMu.Unlock()
 
@@ -398,12 +420,8 @@ func (c *Command) execOpen(ctx context.Context, args []string) (string, error) {
 	}
 
 	// Load storage state after navigation so localStorage lands on the correct origin.
-	if o.loadStoragePath != "" {
-		if err := loadStorageState(page, resolvePath(c.workDir, o.loadStoragePath)); err != nil {
-			_ = page.Close()
-			_ = incognito.Close()
-			return "", fmt.Errorf("playwright open: load-storage: %w", err)
-		}
+	if initialState != nil {
+		applyStorageState(page, initialState)
 	}
 
 	sess := &Session{
@@ -495,10 +513,10 @@ func (c *Command) execClose(ctx context.Context, args []string) (string, error) 
 	}
 	delete(c.sessions, name)
 	c.sessionsMu.Unlock()
-	return c.closeSession(sess, saveStor, saveHAR)
+	return c.closeSession(ctx, sess, saveStor, saveHAR)
 }
 
-func (c *Command) closeSession(sess *Session, saveStor, saveHAR string) (string, error) {
+func (c *Command) closeSession(ctx context.Context, sess *Session, saveStor, saveHAR string) (string, error) {
 	var sb strings.Builder
 
 	// Save storage state before cleanup.
@@ -507,7 +525,7 @@ func (c *Command) closeSession(sess *Session, saveStor, saveHAR string) (string,
 		storPath = sess.saveStoragePath
 	}
 	if storPath != "" && sess.Page != nil {
-		if err := saveStorageState(sess.Page, resolvePath(c.workDir, storPath)); err != nil {
+		if err := saveStorageState(ctx, sess.Page, c.resolveExecPath(ctx, storPath)); err != nil {
 			sb.WriteString(fmt.Sprintf("Warning: save-storage failed: %v\n", err))
 		} else {
 			sb.WriteString(fmt.Sprintf("Storage saved: %s\n", storPath))
@@ -524,7 +542,7 @@ func (c *Command) closeSession(sess *Session, saveStor, saveHAR string) (string,
 		if sess.networkRecorder != nil {
 			entries := sess.networkRecorder.snapshot()
 			sess.networkMu.Unlock()
-			if err := writeHAR(resolvePath(c.workDir, harPath), entries); err != nil {
+			if err := writeHAR(ctx, c.resolveExecPath(ctx, harPath), entries); err != nil {
 				sb.WriteString(fmt.Sprintf("Warning: save-har failed: %v\n", err))
 			} else {
 				sb.WriteString(fmt.Sprintf("HAR saved: %s (%d entries)\n", harPath, len(entries)))
@@ -978,15 +996,19 @@ type nameValuePair struct {
 	Value string `json:"value"`
 }
 
-func loadStorageState(page *rod.Page, path string) error {
-	data, err := os.ReadFile(path)
+func readStorageState(ctx context.Context, path string) (*storageState, error) {
+	data, err := readInputFile(ctx, path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var state storageState
 	if err := json.Unmarshal(data, &state); err != nil {
-		return fmt.Errorf("invalid storage state JSON: %w", err)
+		return nil, fmt.Errorf("invalid storage state JSON: %w", err)
 	}
+	return &state, nil
+}
+
+func applyStorageState(page *rod.Page, state *storageState) {
 	// Restore cookies via CDP.
 	for _, raw := range state.Cookies {
 		var cookie proto.NetworkCookieParam
@@ -1003,10 +1025,18 @@ func loadStorageState(page *rod.Page, path string) error {
 			_, _ = page.Eval(fmt.Sprintf("localStorage.setItem(%s, %s)", string(k), string(v)))
 		}
 	}
+}
+
+func loadStorageState(ctx context.Context, page *rod.Page, path string) error {
+	state, err := readStorageState(ctx, path)
+	if err != nil {
+		return err
+	}
+	applyStorageState(page, state)
 	return nil
 }
 
-func saveStorageState(page *rod.Page, path string) error {
+func saveStorageState(ctx context.Context, page *rod.Page, path string) error {
 	// Collect cookies.
 	cookies, err := page.Cookies(nil)
 	if err != nil {
@@ -1038,10 +1068,10 @@ func saveStorageState(page *rod.Page, path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	return writeFile(ctx, path, data)
 }
 
-func writeHAR(path string, entries []netEntry) error {
+func writeHAR(ctx context.Context, path string, entries []netEntry) error {
 	type harReq struct {
 		Method string `json:"method"`
 		URL    string `json:"url"`
@@ -1073,5 +1103,5 @@ func writeHAR(path string, entries []netEntry) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	return writeFile(ctx, path, data)
 }
