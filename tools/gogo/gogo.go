@@ -59,6 +59,8 @@ func (c *Command) QuickReference() string {
   -f <file>      Output filename
   -O <format>    File output format (JSON Lines: jl)
   -C             Disable compressed file output; use for readable JSON Lines
+  --af           Auto-generate a hidden compressed .dat output file in --path (defaults to the execution directory; prefer -f <file> -O jl -C for readable output)
+  --path <dir>   Output directory for auto-generated files (--af / --hf); defaults to the execution directory
   -j <json-file> Previous-results JSON input file (value required; not output)
   -P port        Print the current runtime port presets
   NOTE: Do not infer top100/top1000/top2k/top12k/full as port presets from another release; use -P port for the current runtime list.
@@ -140,9 +142,11 @@ func (c *Command) injectProxyURL(args []string, proxy string) []string {
 	return append(args, "--proxy", proxy)
 }
 
-// normalizeArgs resolves native file arguments against the task directory.
+// normalizeArgs resolves native file arguments against the task directory and
+// pins auto-generated output files to workDir when --path is omitted.
 func normalizeArgs(args []string, workDir string) []string {
-	return toolargs.ResolveRelativePaths(args, gogoFileFlags, workDir)
+	args = toolargs.ResolveRelativePaths(args, gogoFileFlags, workDir)
+	return ensureAutoFilePath(args, workDir)
 }
 
 var gogoFileFlags = map[string]bool{
