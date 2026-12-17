@@ -94,9 +94,36 @@ func TestNormalizeArgsKeepsOutputFormatsAndResolvesFiles(t *testing.T) {
 		"--json", filepath.Join(dir, "previous.dat"),
 		"--file-output=jsonl",
 		"--exclude-file=" + filepath.Join(dir, "exclude.txt"),
+		"--path", dir,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("normalizeArgs() = %#v, want %#v", got, want)
+	}
+}
+
+func TestNormalizeArgsDefaultsAutoFilePathToWorkDir(t *testing.T) {
+	dir := t.TempDir()
+	abs := filepath.Join(t.TempDir(), "out")
+	tests := []struct {
+		name    string
+		workDir string
+		in      []string
+		want    []string
+	}{
+		{"missing path", dir, []string{"-i", "127.0.0.1", "--af"}, []string{"-i", "127.0.0.1", "--af", "--path", dir}},
+		{"before double dash", dir, []string{"-i", "127.0.0.1", "--af", "--", "x"}, []string{"-i", "127.0.0.1", "--af", "--path", dir, "--", "x"}},
+		{"relative path", dir, []string{"--af", "--path", "sub"}, []string{"--af", "--path", filepath.Join(dir, "sub")}},
+		{"inline relative path", dir, []string{"--af", "--path=sub"}, []string{"--af", "--path=" + filepath.Join(dir, "sub")}},
+		{"absolute path", dir, []string{"--af", "--path", abs}, []string{"--af", "--path", abs}},
+		{"path as another flag value", dir, []string{"--filter", "--path", "--af"}, []string{"--filter", "--path", "--af", "--path", dir}},
+		{"no workdir", "", []string{"-i", "127.0.0.1", "--af"}, []string{"-i", "127.0.0.1", "--af"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeArgs(tc.in, tc.workDir); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("normalizeArgs(%#v) = %#v, want %#v", tc.in, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -323,4 +350,58 @@ func TestGogoPayloadResolutionSymlinkFDAndExistingEF(t *testing.T) {
 			t.Fatalf("gogo %v succeeded under WithAllowedFDs guard", badArgs)
 		}
 	}
+}
+
+func TestRunWritesAutoNamedResultFilesToExecutionDir(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exeDir := filepath.Dir(exe)
+	workflow := "- name: local\n  ip: 127.0.0.1\n  ports: \"1\"\n  file: auto\n"
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"auto file", []string{"-i", "127.0.0.1", "-p", "1", "--af"}},
+		{"workflow", []string{"-w", "local.yaml"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := datFiles(t, exeDir)
+			shared := t.TempDir()
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "local.yaml"), []byte(workflow), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := New(nil)
+			cmd.SetWorkDir(shared)
+			var output bytes.Buffer
+			if _, err := cmd.Run(context.Background(), &coretool.Execution{
+				Args:   tc.args,
+				Dir:    dir,
+				Stdout: &output,
+				Stderr: &output,
+			}); err != nil {
+				t.Fatalf("Run(%v) error = %v\n%s", tc.args, err, output.String())
+			}
+			if got := datFiles(t, dir); len(got) == 0 {
+				t.Fatalf("no auto-named result file in the execution directory\n%s", output.String())
+			}
+			if got := datFiles(t, shared); len(got) != 0 {
+				t.Fatalf("auto-named result file written to the shared command directory: %v", got)
+			}
+			if got := datFiles(t, exeDir); len(got) != len(before) {
+				t.Fatalf("auto-named result file written next to the executable: %v", got)
+			}
+		})
+	}
+}
+
+func datFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, ".*.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return matches
 }
