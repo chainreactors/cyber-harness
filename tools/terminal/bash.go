@@ -660,10 +660,6 @@ func stripWindowsExeSuffix(name string) string {
 	return name
 }
 
-func (t *BashTool) isBridgeCommand(name string) bool {
-	return t.isBridgeCommandForShell(name, t.Shell())
-}
-
 func (t *BashTool) isBridgeCommandForShell(name string, shell ShellInfo) bool {
 	if name == "" || strings.ContainsAny(name, `/\`) {
 		return false
