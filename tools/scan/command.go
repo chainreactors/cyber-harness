@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -95,11 +96,14 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
 	ctx = withInvocationProxy(ctx, egress.ProxyURL)
 	// Command output is consumed by agents and remote hosts as plain text.
-	args := toolargs.ResolveRelativePaths(execution.Args, scanFileFlags, c.WorkDir)
-	if !slices.Contains(args, "--no-color") {
-		args = append(slices.Clone(args), "--no-color")
+	workDir := c.ExecutionDir(ctx, execution.Dir)
+	args := toolargs.ExpandGoFlagsShortArgs(execution.Args, scanBoolShortFlags, scanValueFlags, nil)
+	args = toolargs.ResolveRelativePaths(args, scanFileFlags, scanValueFlags, workDir)
+	args = toolargs.ResolveRelativeExistingPaths(args, scanExistingFileFlags, scanValueFlags, workDir)
+	if !toolargs.HasAnyFlag(args, map[string]bool{"--no-color": true}, scanValueFlags) {
+		args = toolargs.InsertBeforeDoubleDash(args, "--no-color")
 	}
-	out, err := c.execute(ctx, args, execution.Stdout)
+	out, err := c.execute(ctx, args, execution.Stdin, execution.Stdout)
 	if out != "" {
 		fmt.Fprint(execution.Stdout, out)
 	}
@@ -109,7 +113,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	return nil, err
 }
 
-func (c *Command) execute(ctx context.Context, args []string, stream io.Writer) (string, error) {
+func (c *Command) execute(ctx context.Context, args []string, stdin io.Reader, stream io.Writer) (string, error) {
 	var flags flags
 	parser := toolargs.NewGoFlagsParser("scan", &flags)
 	if _, err := parser.ParseArgs(args); err != nil {
@@ -153,11 +157,37 @@ func (c *Command) execute(ctx context.Context, args []string, stream io.Writer) 
 	if (verify == "on" || flags.Sniper) && !available {
 		return "", fmt.Errorf("scan: AI verification and sniper require a configured model provider")
 	}
-	rawInputs, err := readInputs(flags.Inputs, flags.ListFile)
+	stdin = toolargs.CacheStdin(stdin)
+	var tempFiles []string
+	defer func() {
+		for _, p := range tempFiles {
+			_ = os.Remove(p)
+		}
+	}()
+	for _, list := range []*[]string{&flags.Dictionaries, &flags.Rules} {
+		for i, p := range *list {
+			if !toolargs.IsStreamInputPath(p, true) {
+				continue
+			}
+			tmpPath, _, matErr := toolargs.MaterializeInputFile(ctx, p, stdin)
+			if matErr != nil {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
+				return "", fmt.Errorf("scan: %w", matErr)
+			}
+			tempFiles = append(tempFiles, tmpPath)
+			(*list)[i] = tmpPath
+		}
+	}
+	rawInputs, err := readInputs(ctx, flags.Inputs, flags.ListFile, stdin)
 	if err != nil {
 		return "", err
 	}
 	if len(rawInputs) == 0 {
+		if toolargs.IsStreamInputPath(flags.ListFile, true) {
+			return "", nil
+		}
 		return "", fmt.Errorf("scan: no input targets")
 	}
 
@@ -290,8 +320,15 @@ func (c *Command) emitLoots(ctx context.Context, coll *collector) (err error) {
 	return err
 }
 
+var (
+	scanBoolShortFlags = toolargs.GoFlagsBoolShortFlags(&flags{})
+	scanValueFlags     = toolargs.GoFlagsValueFlags(&flags{})
+)
+
 var scanFileFlags = map[string]bool{
 	"-l": true, "--list": true,
-	"-f": true, "--file": true,
+}
+
+var scanExistingFileFlags = map[string]bool{
 	"--dict": true, "--rule": true,
 }

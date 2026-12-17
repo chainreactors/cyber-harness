@@ -3,6 +3,8 @@ package spray
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,9 +13,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	scanengine "github.com/chainreactors/cyber/tools/scan/engine"
 	"github.com/chainreactors/cyber/tools/toolargs"
 	sdkspray "github.com/chainreactors/sdk/spray"
 	spraypkg "github.com/chainreactors/spray/pkg"
@@ -133,13 +137,20 @@ func TestWriteResultSupportsTextAndJSON(t *testing.T) {
 
 func TestResolveRelativePathsOnlyRewritesSprayFileFlags(t *testing.T) {
 	dir := t.TempDir()
-	got := toolargs.ResolveRelativePaths([]string{
+	for _, name := range []string{"dict.txt", "more.txt", "rules.txt", "more-rules.txt", "append.rule", "append.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := []string{
 		"-l", "targets.txt",
 		"-w", "admin{?ld#2}",
 		"-o", "full",
 		"-d", "dict.txt",
+		"-d", "default",
 		"--dict=more.txt",
 		"-r", "rules.txt",
+		"-r", "default",
 		"--rules=more-rules.txt",
 		"-R", "append.rule",
 		"--append=append.txt",
@@ -149,14 +160,18 @@ func TestResolveRelativePathsOnlyRewritesSprayFileFlags(t *testing.T) {
 		"-c", "spray.yaml",
 		"--config=custom.yaml",
 		"--extract-config", "extract.yaml",
-	}, sprayFileFlags, dir)
+	}
+	got := toolargs.ResolveRelativePaths(args, sprayFileFlags, sprayValueFlags, dir)
+	got = toolargs.ResolveRelativeExistingPaths(got, sprayExistingFileFlags, sprayValueFlags, dir)
 	want := []string{
 		"-l", filepath.Join(dir, "targets.txt"),
 		"-w", "admin{?ld#2}",
 		"-o", "full",
 		"-d", filepath.Join(dir, "dict.txt"),
+		"-d", "default",
 		"--dict=" + filepath.Join(dir, "more.txt"),
 		"-r", filepath.Join(dir, "rules.txt"),
+		"-r", "default",
 		"--rules=" + filepath.Join(dir, "more-rules.txt"),
 		"-R", filepath.Join(dir, "append.rule"),
 		"--append=" + filepath.Join(dir, "append.txt"),
@@ -238,3 +253,183 @@ func TestRunReadsURLFileFromExecutionDir(t *testing.T) {
 		t.Fatalf("Run() did not scan the URL file from the execution directory:\n%s", output.String())
 	}
 }
+
+func TestRunStdinListReadsBeforeAcquiringGlobalLock(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	cmd := New(nil)
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		_, err := cmd.Run(t.Context(), &coretool.Execution{
+			Args:   []string{"-l", "-", "-j"},
+			Dir:    t.TempDir(),
+			Stdin:  pr,
+			Stdout: &out,
+			Stderr: &out,
+		})
+		done <- err
+	}()
+
+	// Wait briefly to ensure spray is blocked reading stdin, then prove the
+	// global spray lock is still free (no starvation or pipeline deadlock).
+	time.Sleep(50 * time.Millisecond)
+	acquireCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	release, err := scanengine.AcquireSpray(acquireCtx)
+	if err != nil {
+		t.Fatalf("spray -l - held global spray lock while waiting for stdin: %v", err)
+	}
+	release()
+
+	_, _ = io.WriteString(pw, server.URL+"\n")
+	_ = pw.Close()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("spray -l - failed: %v\n%s", err, out.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("spray -l - did not complete after stdin closed")
+	}
+	if !strings.Contains(out.String(), server.URL) {
+		t.Fatalf("spray -l - output missing target %s:\n%s", server.URL, out.String())
+	}
+}
+
+func TestRunEmptyStdinListReturnsCleanly(t *testing.T) {
+	dir := t.TempDir()
+	// Place a bogus .spray.yaml in dir to verify empty stdin does not fall back to it.
+	if err := os.WriteFile(filepath.Join(dir, ".spray.yaml"), []byte("invalid: [yaml"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := New(nil)
+	var out bytes.Buffer
+	_, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "-", "-j"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("# only comment\n\n"),
+		Stdout: &out,
+		Stderr: &out,
+	})
+	if err != nil {
+		t.Fatalf("empty stdin list returned error: %v (out=%q)", err, out.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected empty output for empty stdin list, got %q", out.String())
+	}
+}
+
+func TestSprayFDAllowlistAndHelpValueBoundary(t *testing.T) {
+	cmd := New(nil)
+	// -H -h has "-h" as a header value, NOT a help request.
+	if toolargs.HasHelpFlag([]string{"-u", "http://127.0.0.1", "-H", "-h"}, sprayValueFlags) {
+		t.Fatal("HasHelpFlag mistook header value -h for help")
+	}
+	if toolargs.HasHelpFlag([]string{"--", "-h"}, sprayValueFlags) {
+		t.Fatal("HasHelpFlag scanned past --")
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, badArgs := range [][]string{
+		{"-u", "http://127.0.0.1:1", "-d", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		{"-u", "http://127.0.0.1:1", "-f", "/dev/stdout"},
+		{"-u", "http://127.0.0.1:1", "-f", fmt.Sprintf("/dev/fd/%d", w.Fd())},
+		{"-u", "http://127.0.0.1:1", "--poc-config", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		{"-u", "http://127.0.0.1:1", "--finger-file", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+	} {
+		var out bytes.Buffer
+		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: t.TempDir(), Stdout: &out, Stderr: &out}); err == nil {
+			t.Fatalf("spray %v succeeded under WithAllowedFDs guard", badArgs)
+		}
+	}
+}
+
+func TestSprayTargetlessMultiStdinAndOrderedLists(t *testing.T) {
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("one"))
+	}))
+	defer srv1.Close()
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("two"))
+	}))
+	defer srv2.Close()
+
+	cmd := New(nil)
+	dir := t.TempDir()
+
+	// 1. Targetless spray must return an explicit error instead of falling back to host os.Stdin.
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-j"},
+		Dir:    dir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err == nil || !strings.Contains(err.Error(), "no input targets specified") {
+		t.Fatalf("targetless spray err = %v, want explicit no-target error", err)
+	}
+
+	// 2. `-l` follows last-flag-wins order whether `-l -` comes first or last
+	// (no `-u` rewrite that would override a later `-l extra.txt`).
+	if err := os.WriteFile(filepath.Join(dir, "extra.txt"), []byte(srv2.URL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "-", "-l", "extra.txt", "-j"},
+		Dir:    dir,
+		Stdin:  strings.NewReader(srv1.URL + "\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("spray -l - -l extra.txt error = %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), srv2.URL) || strings.Contains(out.String(), srv1.URL) {
+		t.Fatalf("spray -l - -l extra.txt should scan only %s (last -l wins):\n%s", srv2.URL, out.String())
+	}
+
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "extra.txt", "-l", "-", "-j"},
+		Dir:    dir,
+		Stdin:  strings.NewReader(srv1.URL + "\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("spray -l extra.txt -l - error = %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), srv1.URL) || strings.Contains(out.String(), srv2.URL) {
+		t.Fatalf("spray -l extra.txt -l - should scan only %s (last -l wins):\n%s", srv1.URL, out.String())
+	}
+
+	// 3. Repeated stdin stream flags (`-l - -l -`) share cached stdin instead of draining to empty.
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "-", "-l", "-", "-j"},
+		Dir:    dir,
+		Stdin:  strings.NewReader(srv1.URL + "\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("spray -l - -l - error = %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), srv1.URL) {
+		t.Fatalf("spray -l - -l - missed cached stdin target:\n%s", out.String())
+	}
+}
+

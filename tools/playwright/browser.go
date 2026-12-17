@@ -16,6 +16,7 @@ import (
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/core/truncate"
 	"github.com/chainreactors/cyber/tools/headless"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/proto"
@@ -268,6 +269,12 @@ Examples:
 // Execute dispatches to the appropriate sub-command.
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("playwright", &err)
+	ctx = withExecIO(ctx, playwrightExecIO{
+		workDir: toolargs.ExecutionDir(ctx, execution.Dir, c.workDir),
+		stdin:   execution.Stdin,
+		stdout:  execution.Stdout,
+		stderr:  execution.Stderr,
+	})
 	args := execution.Args
 	if len(args) == 0 {
 		return nil, fmt.Errorf("playwright: subcommand required\n\n%s", c.Usage())
@@ -780,6 +787,15 @@ func (c *Command) execScreenshot(ctx context.Context, args []string) (string, er
 		return "", err
 	}
 
+	outFile := opts.output
+	if outFile == "" {
+		outFile = fmt.Sprintf("screenshot_%d.png", time.Now().Unix())
+	}
+	outPath := c.resolveExecPath(ctx, outFile)
+	if err := toolargs.ValidateOutputPath(ctx, outPath); err != nil {
+		return "", fmt.Errorf("playwright screenshot: %w", err)
+	}
+
 	page, cleanup, err := c.newPage(ctx, opts.commonOpts)
 	if err != nil {
 		return "", err
@@ -814,13 +830,7 @@ func (c *Command) execScreenshot(ctx context.Context, args []string) (string, er
 		return "", fmt.Errorf("playwright screenshot: capture: %w", err)
 	}
 
-	outFile := opts.output
-	if outFile == "" {
-		outFile = fmt.Sprintf("screenshot_%d.png", time.Now().Unix())
-	}
-	outPath := resolvePath(c.workDir, outFile)
-
-	if err := writeFile(outPath, data); err != nil {
+	if err := writeFile(ctx, outPath, data); err != nil {
 		return "", fmt.Errorf("playwright screenshot: write: %w", err)
 	}
 
@@ -953,6 +963,15 @@ func (c *Command) execPDF(ctx context.Context, args []string) (string, error) {
 		return "", err
 	}
 
+	outFile := opts.output
+	if outFile == "" {
+		outFile = fmt.Sprintf("page_%d.pdf", time.Now().Unix())
+	}
+	outPath := c.resolveExecPath(ctx, outFile)
+	if err := toolargs.ValidateOutputPath(ctx, outPath); err != nil {
+		return "", fmt.Errorf("playwright pdf: %w", err)
+	}
+
 	page, cleanup, err := c.newPage(ctx, opts.commonOpts)
 	if err != nil {
 		return "", err
@@ -988,13 +1007,7 @@ func (c *Command) execPDF(ctx context.Context, args []string) (string, error) {
 		return "", fmt.Errorf("playwright pdf: read: %w", err)
 	}
 
-	outFile := opts.output
-	if outFile == "" {
-		outFile = fmt.Sprintf("page_%d.pdf", time.Now().Unix())
-	}
-	outPath := resolvePath(c.workDir, outFile)
-
-	if err := writeFile(outPath, data); err != nil {
+	if err := writeFile(ctx, outPath, data); err != nil {
 		return "", fmt.Errorf("playwright pdf: write: %w", err)
 	}
 
@@ -1481,11 +1494,37 @@ func formatNetworkOutput(url string, entries []netEntry) string {
 // Helpers
 // ---------------------------------------------------------------------------
 
-func resolvePath(workDir, file string) string {
-	if filepath.IsAbs(file) {
-		return file
+type playwrightExecIOKey struct{}
+
+type playwrightExecIO struct {
+	workDir string
+	stdin   io.Reader
+	stdout  io.Writer
+	stderr  io.Writer
+}
+
+func withExecIO(ctx context.Context, execIO playwrightExecIO) context.Context {
+	return context.WithValue(ctx, playwrightExecIOKey{}, execIO)
+}
+
+func execIOFromContext(ctx context.Context) playwrightExecIO {
+	if ctx == nil {
+		return playwrightExecIO{}
 	}
-	return filepath.Join(workDir, file)
+	v, _ := ctx.Value(playwrightExecIOKey{}).(playwrightExecIO)
+	return v
+}
+
+func (c *Command) resolveExecPath(ctx context.Context, file string) string {
+	workDir := execIOFromContext(ctx).workDir
+	if workDir == "" {
+		workDir = toolargs.ExecutionDir(ctx, "", c.workDir)
+	}
+	return toolargs.ResolvePath(file, workDir)
+}
+
+func readInputFile(ctx context.Context, path string) ([]byte, error) {
+	return toolargs.ReadInputBytes(ctx, path, execIOFromContext(ctx).stdin)
 }
 
 // netEntry used in network capture output formatting.
@@ -1607,10 +1646,26 @@ func responseContentType(resp *proto.NetworkResponse) string {
 	return resp.MIMEType
 }
 
-func writeFile(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+func writeFile(ctx context.Context, path string, data []byte) error {
+	if err := toolargs.ValidateOutputPath(ctx, path); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	if !toolargs.IsStreamInputPath(path, true) {
+		if dir := filepath.Dir(path); dir != "." && dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return err
+			}
+		}
+	}
+	execIO := execIOFromContext(ctx)
+	w, err := toolargs.OpenOutput(ctx, path, false, execIO.stdout, execIO.stderr)
+	if err != nil {
+		return err
+	}
+	_, werr := w.Write(data)
+	cerr := w.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
 }

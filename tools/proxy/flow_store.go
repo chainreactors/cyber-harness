@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,8 @@ type FlowStore struct {
 	flows                   []Flow
 	head, size, seq, cap    int
 	files                   map[string][2]int64
+	failed                  map[flowOwner][]int
+	failedLimit             int
 	bodyBytes, maxBodyBytes int64
 	bodyDir                 string
 	closed                  bool
@@ -42,8 +45,30 @@ func NewFlowStoreWithLimits(cap int, maxBodyBytes int64) *FlowStore {
 	if cap <= 0 {
 		cap = 10000
 	}
-	return &FlowStore{cap: cap, flows: make([]Flow, cap), files: make(map[string][2]int64), maxBodyBytes: maxBodyBytes}
+	return &FlowStore{
+		cap: cap, flows: make([]Flow, cap), files: make(map[string][2]int64),
+		failed: make(map[flowOwner][]int), failedLimit: max(1, cap/failedFlowCapacityShare),
+		maxBodyBytes: maxBodyBytes,
+	}
 }
+
+// failedFlowCapacityShare sets how much of the ring one owner's failed
+// exchanges may occupy: 1/failedFlowCapacityShare of the capacity. A scan that
+// fails thousands of upstream connections then keeps only its newest failures
+// and cannot cycle other owners' exchanges out of the ring.
+const failedFlowCapacityShare = 10
+
+// flowOwner identifies whose exchange a flow is. Unattributed flows share the
+// zero owner.
+type flowOwner struct{ call, operation string }
+
+func ownerOf(f Flow) flowOwner {
+	return flowOwner{call: f.Operation.GetCallId(), operation: f.Operation.GetOperationId()}
+}
+
+// upstreamFailed reports an exchange that ended with an error before any
+// upstream response arrived, such as a refused CONNECT or HTTP dial.
+func upstreamFailed(f Flow) bool { return f.GetResponse() == nil && f.GetError() != "" }
 
 func bodyFileName(id string, side int) string {
 	suffix := ".req"
@@ -65,6 +90,11 @@ func (s *FlowStore) Count() int      { s.mu.RLock(); defer s.mu.RUnlock(); retur
 // ownership with lookup/read so eviction cannot delete a file during a read.
 func (s *FlowStore) putLocked(f Flow, sizes [2]int64) {
 	incoming := storedBytes(sizes)
+	failed := upstreamFailed(f)
+	owner := ownerOf(f)
+	if failed && len(s.failed[owner]) >= s.failedLimit {
+		s.removeLocked(s.positionLocked(s.failed[owner][0]))
+	}
 	for s.size > 0 && (s.size == s.cap || (s.maxBodyBytes > 0 && s.bodyBytes+incoming > s.maxBodyBytes)) {
 		s.evictLocked()
 	}
@@ -73,10 +103,31 @@ func (s *FlowStore) putLocked(f Flow, sizes [2]int64) {
 	s.files[f.Id] = sizes
 	s.bodyBytes += incoming
 	s.seq = max(s.seq, flowSequence(f.Id))
+	if failed {
+		s.failed[owner] = append(s.failed[owner], flowSequence(f.Id))
+	}
 }
 
-func (s *FlowStore) evictLocked() {
-	victim := s.flows[s.head]
+func (s *FlowStore) evictLocked() { s.removeLocked(0) }
+
+// positionLocked finds a retained sequence; the ring is ordered by sequence.
+func (s *FlowStore) positionLocked(sequence int) int {
+	return sort.Search(s.size, func(n int) bool { return flowSequence(s.flows[(s.head+n)%s.cap].Id) >= sequence })
+}
+
+// removeLocked drops the flow at ring position n, shifting the shorter side
+// so the ring stays contiguous and ordered by sequence.
+func (s *FlowStore) removeLocked(n int) {
+	slot := func(i int) int { return (s.head + i) % s.cap }
+	victim := s.flows[slot(n)]
+	if upstreamFailed(victim) {
+		owner := ownerOf(victim)
+		if queue := s.failed[owner][1:]; len(queue) > 0 {
+			s.failed[owner] = queue
+		} else {
+			delete(s.failed, owner)
+		}
+	}
 	previous := s.files[victim.Id]
 	s.bodyBytes -= storedBytes(previous)
 	delete(s.files, victim.Id)
@@ -87,8 +138,18 @@ func (s *FlowStore) evictLocked() {
 			}
 		}
 	}
-	s.flows[s.head] = Flow{}
-	s.head = (s.head + 1) % s.cap
+	if n < s.size/2 {
+		for i := n; i > 0; i-- {
+			s.flows[slot(i)] = s.flows[slot(i-1)]
+		}
+		s.flows[s.head] = Flow{}
+		s.head = (s.head + 1) % s.cap
+	} else {
+		for i := n; i < s.size-1; i++ {
+			s.flows[slot(i)] = s.flows[slot(i+1)]
+		}
+		s.flows[slot(s.size-1)] = Flow{}
+	}
 	s.size--
 }
 
@@ -500,6 +561,7 @@ func (s *FlowStore) Clear() {
 	}
 	clear(s.flows)
 	clear(s.files)
+	clear(s.failed)
 	s.head = 0
 	s.size = 0
 	s.bodyBytes = 0

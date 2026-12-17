@@ -5,6 +5,7 @@ package proc
 
 import (
 	"context"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -58,6 +59,13 @@ func (m *Manager) SetEnvProvider(fn func() []string) {
 	m.envMu.Unlock()
 }
 
+func envLookupKey(key string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(key)
+	}
+	return key
+}
+
 func (m *Manager) openerEnv() []string {
 	env := proc.DefaultEnv()
 	m.envMu.RLock()
@@ -75,7 +83,7 @@ func (m *Manager) openerEnv() []string {
 	for _, list := range [][]string{env, extra} {
 		for _, kv := range list {
 			if k, _, ok := strings.Cut(kv, "="); ok {
-				key := strings.ToUpper(k)
+				key := envLookupKey(k)
 				if idx, exists := seen[key]; exists {
 					merged[idx] = kv
 					continue

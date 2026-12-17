@@ -11,11 +11,11 @@ import (
 )
 
 // The relay's spec is not committed (cyber-relay is private). When it has been
-// fetched, the committed client must be exactly what it generates.
+// copied in, the committed client must be exactly what it generates.
 func TestGeneratedClientIsCurrent(t *testing.T) {
 	spec, err := os.ReadFile(filepath.Join("testdata", "openapi.json"))
 	if os.IsNotExist(err) {
-		t.Skip("testdata/openapi.json is absent; run `go generate ./tools/relay` (needs read access to cyber-relay)")
+		t.Skip("testdata/openapi.json is absent; copy docs/openapi.json at the go:generate -ref from a cyber-relay checkout (see doc.go)")
 	}
 	if err != nil {
 		t.Fatal(err)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	aop "github.com/chainreactors/cyber/aop"
@@ -59,8 +60,7 @@ func (c *Command) QuickReference() string {
   -f <file>      Output filename
   -O <format>    File output format (JSON Lines: jl)
   -C             Disable compressed file output; use for readable JSON Lines
-  --af           Auto-generate a hidden compressed .dat output file in --path (defaults to the execution directory; prefer -f <file> -O jl -C for readable output)
-  --path <dir>   Output directory for auto-generated files (--af / --hf); defaults to the execution directory
+  --path <dir>   Directory for auto-named result files (--af, --hf, smart modes, workflows); defaults to the execution directory
   -j <json-file> Previous-results JSON input file (value required; not output)
   -P port        Print the current runtime port presets
   NOTE: Do not infer top100/top1000/top2k/top12k/full as port presets from another release; use -P port for the current runtime list.
@@ -78,11 +78,33 @@ func (c *Command) QuickReference() string {
 
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("gogo", &err)
-	args := normalizeArgs(execution.Args, c.ExecutionDir(execution.Dir))
+	args := expandGogoStdinFlags(execution.Args)
+	args = toolargs.RewriteFlagValue(args, gogoFormatFlags, gogoValueFlags, "stdin", "-")
+	workDir := c.ExecutionDir(ctx, execution.Dir)
+	args = normalizeArgs(args, workDir)
+	if !toolargs.HasHelpFlag(args, gogoValueFlags) {
+		mat, matErr := toolargs.MaterializeStreamFlags(ctx, args, gogoStreamFlags, gogoValueFlags, execution.Stdin)
+		if matErr != nil {
+			return nil, fmt.Errorf("gogo: %w", matErr)
+		}
+		defer mat.Cleanup()
+		args = mat.Args
+		if err := toolargs.ValidateFileFlags(ctx, args, gogoNonStreamFileFlags, gogoValueFlags); err != nil {
+			return nil, fmt.Errorf("gogo: %w", err)
+		}
+		var payloadErr error
+		args, payloadErr = resolveAndValidateGogoPayloadFlags(ctx, args, workDir)
+		if payloadErr != nil {
+			return nil, fmt.Errorf("gogo: %w", payloadErr)
+		}
+		if mat.AllTargetsEmpty() && !hasExplicitGogoInput(args) {
+			return nil, nil
+		}
+	}
 	egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
 	args = c.injectProxyURL(args, egress.ProxyURL)
 
-	if toolargs.BoolFlagEnabled(args, "--debug") {
+	if toolargs.BoolFlagEnabledWith(args, map[string]bool{"--debug": true}, gogoValueFlags) {
 		restoreDebug := telemetry.ActivateDebug(c.Logger)
 		defer restoreDebug()
 		c.Logger.Debugf("gogo debug enabled")
@@ -136,26 +158,130 @@ func (c *Command) injectProxyURL(args []string, proxy string) []string {
 	if proxy == "" {
 		return args
 	}
-	if toolargs.HasFlag(args, "--proxy") {
+	if toolargs.HasAnyFlag(args, map[string]bool{"--proxy": true}, gogoValueFlags) {
 		return args
 	}
-	return append(args, "--proxy", proxy)
+	return toolargs.InsertBeforeDoubleDash(args, "--proxy", proxy)
 }
 
 // normalizeArgs resolves native file arguments against the task directory and
-// pins auto-generated output files to workDir when --path is omitted.
+// defaults --path, the directory of gogo's auto-named result files, to it.
 func normalizeArgs(args []string, workDir string) []string {
-	args = toolargs.ResolveRelativePaths(args, gogoFileFlags, workDir)
-	return ensureAutoFilePath(args, workDir)
+	args = toolargs.ResolveRelativePaths(args, gogoFileFlags, gogoValueFlags, workDir)
+	args = toolargs.ResolveRelativeExistingPaths(args, gogoExistingFileFlags, gogoValueFlags, workDir)
+	if workDir == "" || toolargs.HasAnyFlag(args, gogoPathFlags, gogoValueFlags) {
+		return args
+	}
+	return toolargs.InsertBeforeDoubleDash(args, "--path", workDir)
+}
+
+func expandGogoStdinFlags(args []string) []string {
+	return toolargs.ExpandGoFlagsShortArgs(args, gogoBoolShortFlags, gogoValueFlags, gogoStdinExpand)
+}
+
+func resolveAndValidateGogoPayloadFlags(ctx context.Context, args []string, workDir string) ([]string, error) {
+	out := append([]string(nil), args...)
+	for i := 0; i < len(out); i++ {
+		arg := out[i]
+		if arg == "--" {
+			return out, nil
+		}
+		var val string
+		var inlineEq, matched bool
+		if key, v, ok := strings.Cut(arg, "="); ok {
+			if key == "--payload" {
+				val, inlineEq, matched = v, true, true
+			}
+		} else if arg == "--payload" && i+1 < len(out) {
+			i++
+			val, matched = out[i], true
+		} else if gogoValueFlags[arg] && i+1 < len(out) {
+			i++
+		}
+		if !matched {
+			continue
+		}
+		if name, pathPart, ok := strings.Cut(val, "="); ok {
+			if err := toolargs.ValidateDevicePath(ctx, toolargs.ResolvePath(pathPart, workDir)); err != nil {
+				return nil, err
+			}
+			resolved := toolargs.ResolveExistingPath(pathPart, workDir)
+			if resolved != pathPart {
+				rewritten := name + "=" + resolved
+				if inlineEq {
+					out[i] = "--payload=" + rewritten
+				} else {
+					out[i] = rewritten
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func hasExplicitGogoInput(args []string) bool {
+	return toolargs.HasAnyFlag(args, gogoExplicitInputFlags, gogoValueFlags)
+}
+
+var (
+	gogoBoolShortFlags = toolargs.GoFlagsBoolShortFlags(&gogocore.Runner{})
+	gogoValueFlags     = toolargs.GoFlagsValueFlags(&gogocore.Runner{})
+)
+
+var gogoStdinExpand = map[rune][]string{
+	'L': {"-l", "-"},
+	'J': {"-j", "-"},
+	'W': {"-w", "-"},
+}
+
+var gogoFormatFlags = map[string]bool{
+	"-F": true, "--format": true,
+}
+
+var gogoExplicitInputFlags = map[string]bool{
+	"-i": true, "--ip": true,
+	"-l": true, "--list": true,
+	"-j": true, "--json": true,
+	"-F": true, "--format": true,
+	"-P": true, "--print": true,
+	"-w": true, "--workflow": true,
+	"--version": true,
+}
+
+var gogoStreamFlags = map[string]toolargs.StreamFlagSpec{
+	"-l":             {Mode: toolargs.StreamFlagLines, Target: true},
+	"--list":         {Mode: toolargs.StreamFlagLines, Target: true},
+	"-j":             {Mode: toolargs.StreamFlagBytes, Target: true},
+	"--json":         {Mode: toolargs.StreamFlagBytes, Target: true},
+	"-w":             {Mode: toolargs.StreamFlagBytes, Target: true},
+	"--workflow":     {Mode: toolargs.StreamFlagBytes, Target: true},
+	"-F":             {Mode: toolargs.StreamFlagBytes, Target: true},
+	"--format":       {Mode: toolargs.StreamFlagBytes, Target: true},
+	"--exclude-file": {Mode: toolargs.StreamFlagLines},
+	"--port-config":  {Mode: toolargs.StreamFlagBytes},
+	"--ef":           {Mode: toolargs.StreamFlagBytes},
+	"--ff":           {Mode: toolargs.StreamFlagBytes},
+}
+
+var gogoNonStreamFileFlags = map[string]bool{
+	"-f": true, "--file": true,
+	"--path": true,
 }
 
 var gogoFileFlags = map[string]bool{
 	"-f": true, "--file": true,
 	"--path": true,
-	"-l":     true, "-L": true, "--list": true,
+	"-l":     true, "--list": true,
 	"-j": true, "--json": true,
 	"-F": true, "--format": true,
 	"--exclude-file": true,
 	"--port-config":  true,
-	"--ef":           true, "--ff": true,
+	"--ff":           true,
+}
+
+var gogoPathFlags = map[string]bool{"--path": true}
+
+var gogoExistingFileFlags = map[string]bool{
+	"-w": true, "--workflow": true,
+	"--ef": true,
 }

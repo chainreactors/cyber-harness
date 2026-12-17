@@ -16,6 +16,7 @@ import (
 	"time"
 
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 const testKey = "cr_sub_test"
@@ -262,6 +263,21 @@ func TestCommandFlags(t *testing.T) {
 	}
 }
 
+// An unreachable page is a 200 with empty title and content; the agent sees
+// why only through fetch_error, so the command must print it.
+func TestCommandShowsFetchError(t *testing.T) {
+	client, _ := fakeRelay(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"title":"","content":"","routed_group":"web_search","fetch_error":"target page fetch timed out"}`)
+	})
+	out, err := runCommand(t, client, "", "fetch-web-page", "https://docs.example.com/advisory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `"fetch_error": "target page fetch timed out"`) {
+		t.Fatalf("fetch-web-page output lacks fetch_error:\n%s", out)
+	}
+}
+
 func TestCommandHelpComesFromTheSpec(t *testing.T) {
 	client, calls := fakeRelay(t, nil)
 	overview, err := runCommand(t, client, "")
@@ -284,5 +300,52 @@ func TestCommandHelpComesFromTheSpec(t *testing.T) {
 	}
 	if len(calls()) != 0 {
 		t.Fatal("help called the relay")
+	}
+}
+
+func TestRelayCommandStdinAndFDAllowlist(t *testing.T) {
+	client, calls := fakeRelay(t, nil)
+	cmd := NewCommand(client)
+
+	// 1. --body @- reads JSON body from execution.Stdin.
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"acquire-proxy", "--body", "@-"},
+		Dir:    t.TempDir(),
+		Stdin:  strings.NewReader(`{"region":"global","country":"JP"}`),
+		Stdout: &out,
+	}); err != nil {
+		t.Fatalf("relay --body @- failed: %v", err)
+	}
+	gotCalls := calls()
+	if len(gotCalls) != 1 || gotCalls[0].body["country"] != "JP" {
+		t.Fatalf("relay --body @- calls = %+v", gotCalls)
+	}
+
+	// 2. Unforwarded /dev/fd/N on @path is rejected before contacting the server.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
+	restrictedCtx := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, args := range [][]string{
+		{"acquire-proxy", "--body", "@" + fdPath},
+		{"solve-captcha", "image_text", "--image", "@" + fdPath},
+	} {
+		out.Reset()
+		_, runErr := cmd.Run(restrictedCtx, &coretool.Execution{
+			Args:   args,
+			Dir:    t.TempDir(),
+			Stdout: &out,
+		})
+		if runErr == nil || !strings.Contains(runErr.Error(), "not forwarded") {
+			t.Fatalf("relay %v err = %v, want unforwarded FD error", args, runErr)
+		}
+	}
+	if len(calls()) != 1 {
+		t.Fatalf("unforwarded FD calls reached relay server: %d", len(calls()))
 	}
 }

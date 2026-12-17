@@ -88,6 +88,7 @@ cyber.yaml
 /cmd/web/static/*
 !/cmd/web/static/.gitkeep
 
-# cyber-relay data-plane reference, fetched by `go generate ./tools/relay`
-# (cyber-relay is private; the SDK test checks against it when present).
+# cyber-relay data-plane reference, copied from a cyber-relay checkout for
+# `go generate ./tools/relay` (cyber-relay is private; the SDK test checks
+# against it when present).
 tools/relay/testdata/openapi.json

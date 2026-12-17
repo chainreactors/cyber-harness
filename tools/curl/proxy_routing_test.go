@@ -72,7 +72,7 @@ func TestConnectionMappingsThroughHTTPAndHTTPSProxies(t *testing.T) {
 				t.Fatal(err)
 			}
 			var out strings.Builder
-			if err := New().do(t.Context(), req, egress, "", &out, io.Discard); err != nil || out.String() != "origin.test" {
+			if err := New().do(t.Context(), req, egress, "", nil, &out, io.Discard); err != nil || out.String() != "origin.test" {
 				t.Fatalf("proxy output=%q error=%v", out.String(), err)
 			}
 		})

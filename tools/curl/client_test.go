@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +21,7 @@ import (
 	toolpb "github.com/chainreactors/cyber/aop/tool"
 	coreevents "github.com/chainreactors/cyber/core/events"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 // run is a small harness: parse args, execute against a real server, capture
@@ -35,7 +39,7 @@ func run(t *testing.T, args []string, env, workDir string) (stdout, stderr strin
 	if env != "" {
 		egress = coretool.ResolveEgress([]string{env}, c.Proxy)
 	}
-	err = c.do(context.Background(), req, egress, workDir, &out, &errb)
+	err = c.do(context.Background(), req, egress, workDir, nil, &out, &errb)
 	return out.String(), errb.String(), err
 }
 
@@ -74,7 +78,7 @@ func TestResponseEmitsSprayArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout, stderr strings.Builder
-	if err := New().WithEvents(bus).do(context.Background(), req, coretool.Egress{}, "", &stdout, &stderr); err != nil {
+	if err := New().WithEvents(bus).do(context.Background(), req, coretool.Egress{}, "", nil, &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	if artifact == nil {
@@ -852,5 +856,325 @@ func TestHTTP2Negotiation(t *testing.T) {
 	}
 	if proto != "HTTP/2.0" {
 		t.Fatalf("protocol = %q, want HTTP/2.0", proto)
+	}
+}
+
+func TestCurlReadsStdinAndCancelableFDPipes(t *testing.T) {
+	var gotBody, gotCookie, gotForm string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCookie = r.Header.Get("Cookie")
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+			if err := r.ParseMultipartForm(1 << 20); err == nil {
+				if f, _, err := r.FormFile("up"); err == nil {
+					b, _ := io.ReadAll(f)
+					gotForm = string(b)
+					_ = f.Close()
+				}
+			}
+		} else {
+			b, _ := io.ReadAll(r.Body)
+			gotBody = string(b)
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	for _, src := range []string{"@-", "@/dev/stdin"} {
+		gotBody = ""
+		var out, errb bytes.Buffer
+		_, err := New().Run(t.Context(), &coretool.Execution{
+			Args:   []string{"-X", "POST", "-d", src, srv.URL},
+			Dir:    t.TempDir(),
+			Stdin:  strings.NewReader("{\"hello\":\"world\"}\n"),
+			Stdout: &out,
+			Stderr: &errb,
+		})
+		if err != nil {
+			t.Fatalf("curl -d %s: %v (stderr=%s)", src, err, errb.String())
+		}
+		if gotBody != `{"hello":"world"}` {
+			t.Fatalf("curl -d %s body = %q", src, gotBody)
+		}
+	}
+
+	// Multipart upload from stdin (-F up=@-)
+	gotForm = ""
+	if _, err := New().Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-F", "up=@-", srv.URL},
+		Dir:    t.TempDir(),
+		Stdin:  strings.NewReader("multipart-bytes"),
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("curl -F up=@-: %v", err)
+	}
+	if gotForm != "multipart-bytes" {
+		t.Fatalf("multipart form body = %q", gotForm)
+	}
+
+	// Cookie file from stdin (-b -)
+	gotCookie = ""
+	if _, err := New().Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-b", "-", srv.URL},
+		Dir:    t.TempDir(),
+		Stdin:  strings.NewReader("sid=fromstdin\n"),
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("curl -b -: %v", err)
+	}
+	if gotCookie != "sid=fromstdin" {
+		t.Fatalf("cookie from stdin = %q", gotCookie)
+	}
+
+	// --data-urlencode name@- from stdin
+	gotBody = ""
+	if _, err := New().Run(t.Context(), &coretool.Execution{
+		Args:   []string{"--data-urlencode", "payload@-", srv.URL},
+		Dir:    t.TempDir(),
+		Stdin:  strings.NewReader("a b=c"),
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("curl --data-urlencode payload@-: %v", err)
+	}
+	if gotBody != "payload=a%20b%3Dc" {
+		t.Fatalf("--data-urlencode payload@- body = %q", gotBody)
+	}
+
+	// /dev/stdout, /dev/stderr, and -c - route through execution streams without touching host FDs.
+	var outBuf, errBuf bytes.Buffer
+	if _, err := New().Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-o", "/dev/stdout", "-D", "/dev/stderr", "--trace-ascii", "/dev/stderr", srv.URL},
+		Dir:    t.TempDir(),
+		Stdout: &outBuf,
+		Stderr: &errBuf,
+	}); err != nil {
+		t.Fatalf("curl /dev/stdout & /dev/stderr: %v", err)
+	}
+	if outBuf.String() != "ok" || !strings.Contains(errBuf.String(), "200 OK") {
+		t.Fatalf("curl std output routing: out=%q err=%q", outBuf.String(), errBuf.String())
+	}
+
+	// Retry with -o /dev/stdout must not panic on rewind.
+	attempts := 0
+	retrySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts++
+		if attempts == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("busy"))
+			return
+		}
+		_, _ = w.Write([]byte("recovered"))
+	}))
+	defer retrySrv.Close()
+	outBuf.Reset()
+	if _, err := New().Run(t.Context(), &coretool.Execution{
+		Args:   []string{"--retry", "1", "--retry-delay", "0.01", "-o", "/dev/stdout", retrySrv.URL},
+		Dir:    t.TempDir(),
+		Stdout: &outBuf,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("curl --retry -o /dev/stdout: %v", err)
+	}
+	if !strings.Contains(outBuf.String(), "recovered") {
+		t.Fatalf("curl retry -o /dev/stdout out=%q", outBuf.String())
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	// Write-only /dev/fd/N pipe output (-o >(cmd)) must succeed without macOS O_RDWR EACCES.
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outR.Close()
+	gotOutPipe := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(outR)
+		gotOutPipe <- string(b)
+	}()
+	if _, err := New().Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-o", fmt.Sprintf("/dev/fd/%d", outW.Fd()), srv.URL},
+		Dir:    t.TempDir(),
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err != nil {
+		_ = outW.Close()
+		t.Fatalf("curl -o /dev/fd/<write-pipe>: %v", err)
+	}
+	_ = outW.Close()
+	if got := <-gotOutPipe; got != "ok" {
+		t.Fatalf("curl -o /dev/fd/<write-pipe> got %q, want ok", got)
+	}
+
+	// Cancelable /dev/fd/N process-substitution input on Unix.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err = New().Run(ctx, &coretool.Execution{
+		Args:   []string{"-X", "POST", "-d", fmt.Sprintf("@/dev/fd/%d", r.Fd()), srv.URL},
+		Dir:    t.TempDir(),
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("curl -d @/dev/fd cancel err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("curl -d @/dev/fd cancel stalled for %s", elapsed)
+	}
+}
+
+type stalledContextReader struct{}
+
+func (stalledContextReader) Read([]byte) (int, error) {
+	return 0, io.EOF
+}
+
+func (stalledContextReader) ReadContext(ctx context.Context, _ []byte) (int, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func TestCurlMaxTimeBoundsStalledStdinAndDashOutputRouting(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "abc123", Path: "/"})
+		_, _ = w.Write([]byte("body-dash"))
+	}))
+	defer srv.Close()
+
+	// 1. -m must bound reading stalled context-aware stdin (-d @-) and return curl (28) timeout.
+	started := time.Now()
+	_, err := New().Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-m", "0.05", "-X", "POST", "-d", "@-", srv.URL},
+		Dir:    t.TempDir(),
+		Stdin:  stalledContextReader{},
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+	if err == nil || !strings.Contains(err.Error(), "curl: (28)") {
+		t.Fatalf("curl -m 0.05 -d @- (ctx reader) err = %v, want curl (28) timeout", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("curl -m 0.05 -d @- (ctx reader) stalled for %s", elapsed)
+	}
+
+	// 1b. On Unix, -m must also bound reading a stalled OS pipe stdin via SetReadDeadline.
+	if runtime.GOOS != "windows" {
+		pr, pw, pipeErr := os.Pipe()
+		if pipeErr != nil {
+			t.Fatal(pipeErr)
+		}
+		defer pr.Close()
+		defer pw.Close()
+
+		started = time.Now()
+		_, err = New().Run(t.Context(), &coretool.Execution{
+			Args:   []string{"-m", "0.05", "-X", "POST", "-d", "@-", srv.URL},
+			Dir:    t.TempDir(),
+			Stdin:  pr,
+			Stdout: io.Discard,
+			Stderr: io.Discard,
+		})
+		if err == nil || !strings.Contains(err.Error(), "curl: (28)") {
+			t.Fatalf("curl -m 0.05 -d @- (os.Pipe) err = %v, want curl (28) timeout", err)
+		}
+		if elapsed := time.Since(started); elapsed > 2*time.Second {
+			t.Fatalf("curl -m 0.05 -d @- (os.Pipe) stalled for %s", elapsed)
+		}
+	}
+
+	// 2. -o -, -D -, -c -, and --trace-ascii - route to execution.Stdout without creating a literal "-" file.
+	workDir := t.TempDir()
+	var outBuf, errBuf bytes.Buffer
+	if _, err := New().Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-o", "-", "-D", "-", "-c", "-", "--trace-ascii", "-", srv.URL},
+		Dir:    workDir,
+		Stdout: &outBuf,
+		Stderr: &errBuf,
+	}); err != nil {
+		t.Fatalf("curl dash outputs failed: %v", err)
+	}
+	out := outBuf.String()
+	for _, want := range []string{"body-dash", "200 OK", "sid", "== Info:"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("curl dash output missing %q: %q", want, out)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(workDir, "-")); !os.IsNotExist(statErr) {
+		t.Fatalf("curl dash output created literal '-' file: statErr=%v", statErr)
+	}
+
+	// 3. -s -c /dev/fd/99 under bridge allowlist must fail instead of silently succeeding.
+	if runtime.GOOS != "windows" {
+		guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+		_, err := New().Run(guarded, &coretool.Execution{
+			Args:   []string{"-s", "-c", "/dev/fd/99", srv.URL},
+			Dir:    workDir,
+			Stdout: io.Discard,
+			Stderr: io.Discard,
+		})
+		if err == nil || !strings.Contains(err.Error(), "curl: (23)") {
+			t.Fatalf("curl -s -c /dev/fd/99 err = %v, want curl (23)", err)
+		}
+
+		// 4. CURL_CA_BUNDLE pointing to an unforwarded host FD must be blocked by WithAllowedFDs.
+		caR, caW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer caR.Close()
+		defer caW.Close()
+		_, err = New().Run(guarded, &coretool.Execution{
+			Args:   []string{srv.URL},
+			Dir:    workDir,
+			Env:    []string{fmt.Sprintf("CURL_CA_BUNDLE=/dev/fd/%d", caR.Fd())},
+			Stdout: io.Discard,
+			Stderr: io.Discard,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not forwarded") {
+			t.Fatalf("curl CURL_CA_BUNDLE unforwarded FD err = %v, want not forwarded", err)
+		}
+
+		// 5. -m bounds stalled output pipe (-o and --trace-ascii) and returns curl (28).
+		bigBody := strings.Repeat("Z", 512<<10)
+		bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, bigBody)
+		}))
+		defer bigSrv.Close()
+
+		for _, flag := range []string{"-o", "--trace-ascii"} {
+			t.Run("max_time_stalled_pipe_"+flag, func(t *testing.T) {
+				pr, pw, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pr.Close()
+				defer pw.Close()
+				allowed := toolargs.WithAllowedFDs(t.Context(), []int{int(pw.Fd())})
+				started := time.Now()
+				_, err = New().Run(allowed, &coretool.Execution{
+					Args:   []string{"-m", "0.08", flag, fmt.Sprintf("/dev/fd/%d", pw.Fd()), bigSrv.URL},
+					Dir:    workDir,
+					Stdout: io.Discard,
+					Stderr: io.Discard,
+				})
+				if err == nil || !strings.Contains(err.Error(), "curl: (28)") {
+					t.Fatalf("curl -m 0.08 %s stalled pipe err = %v, want curl (28)", flag, err)
+				}
+				if elapsed := time.Since(started); elapsed > 2*time.Second {
+					t.Fatalf("curl -m 0.08 %s stalled for %s", flag, elapsed)
+				}
+			})
+		}
 	}
 }

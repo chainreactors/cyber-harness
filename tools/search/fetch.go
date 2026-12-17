@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -18,6 +17,7 @@ import (
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/core/truncate"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 const (
@@ -163,7 +163,7 @@ func (c *FetchCommand) WithProxyCA(ca string) *FetchCommand {
 	return c
 }
 
-func fetchClientForProxy(proxy, caPath string) (*http.Client, error) {
+func fetchClientForProxy(ctx context.Context, workDir, proxy, caPath string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck // DefaultTransport is always *http.Transport
 	// Never inherit an ambient process proxy; the invocation's resolved route is
 	// the sole egress authority for this request.
@@ -184,7 +184,7 @@ func fetchClientForProxy(proxy, caPath string) (*http.Client, error) {
 		if err != nil || pool == nil {
 			pool = x509.NewCertPool()
 		}
-		pem, err := os.ReadFile(caPath)
+		pem, err := toolargs.ReadInputBytes(ctx, toolargs.ResolvePath(caPath, workDir), nil)
 		if err != nil {
 			return nil, fmt.Errorf("fetch: read CA bundle %q: %w", caPath, err)
 		}
@@ -230,7 +230,8 @@ func (c *FetchCommand) Run(ctx context.Context, execution *coretool.Execution) (
 	}
 
 	egress := coretool.ResolveExecutionEgress(execution, c.proxy)
-	client, err := fetchClientForProxy(egress.ProxyURL, egress.CAPath)
+	workDir := toolargs.ExecutionDir(ctx, execution.Dir, "")
+	client, err := fetchClientForProxy(ctx, workDir, egress.ProxyURL, egress.CAPath)
 	if err != nil {
 		return nil, err
 	}

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -171,5 +173,29 @@ func TestCommandSupportsJSONAndStrictFailure(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "OKF test failed") || !strings.Contains(output.String(), "ERROR") {
 		t.Fatalf("strict command error=%v output=%q", err, output.String())
+	}
+}
+
+func TestCommandRejectsStreamAndUnforwardedFDPaths(t *testing.T) {
+	command := NewCommand()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	restrictedCtx := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, target := range []string{"/dev/stdin", fmt.Sprintf("/dev/fd/%d", r.Fd())} {
+		var out bytes.Buffer
+		_, runErr := command.Run(restrictedCtx, &coretool.Execution{
+			Args:   []string{"validate", target},
+			Dir:    t.TempDir(),
+			Stdout: &out,
+			Stderr: &out,
+		})
+		if runErr == nil {
+			t.Fatalf("okf validate %s succeeded unexpectedly", target)
+		}
 	}
 }

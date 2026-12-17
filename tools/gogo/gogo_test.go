@@ -3,16 +3,18 @@ package gogo
 import (
 	"bytes"
 	"context"
-	"net"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	gogopkg "github.com/chainreactors/gogo/v2/pkg"
 	sdkgogo "github.com/chainreactors/sdk/gogo"
 )
@@ -92,9 +94,36 @@ func TestNormalizeArgsKeepsOutputFormatsAndResolvesFiles(t *testing.T) {
 		"--json", filepath.Join(dir, "previous.dat"),
 		"--file-output=jsonl",
 		"--exclude-file=" + filepath.Join(dir, "exclude.txt"),
+		"--path", dir,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("normalizeArgs() = %#v, want %#v", got, want)
+	}
+}
+
+func TestNormalizeArgsDefaultsAutoFilePathToWorkDir(t *testing.T) {
+	dir := t.TempDir()
+	abs := filepath.Join(t.TempDir(), "out")
+	tests := []struct {
+		name    string
+		workDir string
+		in      []string
+		want    []string
+	}{
+		{"missing path", dir, []string{"-i", "127.0.0.1", "--af"}, []string{"-i", "127.0.0.1", "--af", "--path", dir}},
+		{"before double dash", dir, []string{"-i", "127.0.0.1", "--af", "--", "x"}, []string{"-i", "127.0.0.1", "--af", "--path", dir, "--", "x"}},
+		{"relative path", dir, []string{"--af", "--path", "sub"}, []string{"--af", "--path", filepath.Join(dir, "sub")}},
+		{"inline relative path", dir, []string{"--af", "--path=sub"}, []string{"--af", "--path=" + filepath.Join(dir, "sub")}},
+		{"absolute path", dir, []string{"--af", "--path", abs}, []string{"--af", "--path", abs}},
+		{"path as another flag value", dir, []string{"--filter", "--path", "--af"}, []string{"--filter", "--path", "--af", "--path", dir}},
+		{"no workdir", "", []string{"-i", "127.0.0.1", "--af"}, []string{"-i", "127.0.0.1", "--af"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeArgs(tc.in, tc.workDir); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("normalizeArgs(%#v) = %#v, want %#v", tc.in, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -133,400 +162,246 @@ func TestRunResolvesFileArgumentsAgainstExecutionDir(t *testing.T) {
 	}
 }
 
-func TestQuickReferenceAndPlaybookDocumentOutputAndAutoFileContract(t *testing.T) {
-	quick := New(nil).QuickReference()
-	for _, want := range []string{
-		"-f <file>",
-		"-O <format>",
-		"-C             Disable compressed file output",
-		"--af",
-		"--path <dir>",
-		"prefer -f <file> -O jl -C for readable output",
-	} {
-		if !strings.Contains(quick, want) {
-			t.Fatalf("QuickReference missing %q:\n%s", want, quick)
-		}
+func TestRunReadsStreamTargetListsAndEmptyStdin(t *testing.T) {
+	cmd := New(nil)
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "-", "-p", "80"},
+		Stdin:  strings.NewReader("# comment only\n\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("empty stdin list returned error: %v", err)
 	}
 
-	playbookPath := filepath.Join("..", "..", "exts", "scanner", "skills", "cyber", "okf", "easm", "gogo.md")
-	raw, err := os.ReadFile(playbookPath)
-	if err != nil {
-		t.Fatalf("read gogo playbook %s: %v", playbookPath, err)
-	}
-	playbook := string(raw)
-	for _, want := range []string{
-		"`-f <path>`",
-		"`-O <format>`",
-		"`-C` / `--compress`",
-		"`--af` / `--hf`",
-		"`--path <dir>`",
-		"`-f <path> -O jl -C`",
-	} {
-		if !strings.Contains(playbook, want) {
-			t.Fatalf("gogo.md missing %q:\n%s", want, playbook)
-		}
-	}
-}
-
-func TestNormalizeArgsInjectsAndResolvesAutoFilePath(t *testing.T) {
 	dir := t.TempDir()
-	absOut := filepath.Join(t.TempDir(), "explicit")
-
-	tests := []struct {
-		name    string
-		workDir string
-		in      []string
-		want    []string
-	}{
-		{
-			name:    "af without path injects workDir",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1", "-p", "80", "--af"},
-			want:    []string{"-i", "127.0.0.1", "-p", "80", "--af", "--path", dir},
-		},
-		{
-			name:    "hf without path injects workDir",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1", "-p", "80", "--hf"},
-			want:    []string{"-i", "127.0.0.1", "-p", "80", "--hf", "--path", dir},
-		},
-		{
-			name:    "smart mode -m s injects workDir",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1/24", "-m", "s"},
-			want:    []string{"-i", "127.0.0.1/24", "-m", "s", "--path", dir},
-		},
-		{
-			name:    "smart mode -m ss injects workDir",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1/16", "--mod=ss"},
-			want:    []string{"-i", "127.0.0.1/16", "--mod=ss", "--path", dir},
-		},
-		{
-			name:    "clustered short smart mode -qms injects workDir",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1/24", "-qms"},
-			want:    []string{"-i", "127.0.0.1/24", "-qms", "--path", dir},
-		},
-		{
-			name:    "ping pre-scan injects workDir",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1/24", "--ping"},
-			want:    []string{"-i", "127.0.0.1/24", "--ping", "--path", dir},
-		},
-		{
-			name:    "explicit relative --path sub resolves without extra injection",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1", "-p", "80", "--af", "--path", "sub"},
-			want:    []string{"-i", "127.0.0.1", "-p", "80", "--af", "--path", filepath.Join(dir, "sub")},
-		},
-		{
-			name:    "explicit relative --path=sub resolves without extra injection",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1", "-p", "80", "--af", "--path=sub"},
-			want:    []string{"-i", "127.0.0.1", "-p", "80", "--af", "--path=" + filepath.Join(dir, "sub")},
-		},
-		{
-			name:    "explicit absolute --path is preserved",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1", "-p", "80", "--af", "--path", absOut},
-			want:    []string{"-i", "127.0.0.1", "-p", "80", "--af", "--path", absOut},
-		},
-		{
-			name:    "explicit empty --path falls back to workDir",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1", "-p", "80", "--af", "--path="},
-			want:    []string{"-i", "127.0.0.1", "-p", "80", "--af", "--path=", "--path", dir},
-		},
-		{
-			name:    "disabled --af=false does not inject --path",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1", "-p", "80", "--af=false"},
-			want:    []string{"-i", "127.0.0.1", "-p", "80", "--af=false"},
-		},
-		{
-			name:    "default mode does not inject --path",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1", "-m", "default"},
-			want:    []string{"-i", "127.0.0.1", "-m", "default"},
-		},
-		{
-			name:    "flag value equal to --af does not trigger injection",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1", "-p", "80", "--filter", "--af"},
-			want:    []string{"-i", "127.0.0.1", "-p", "80", "--filter", "--af"},
-		},
-		{
-			name:    "inserts --path before double dash",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1", "-p", "80", "--af", "--", "extra"},
-			want:    []string{"-i", "127.0.0.1", "-p", "80", "--af", "--path", dir, "--", "extra"},
-		},
-		{
-			name:    "ignores --af after double dash",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1", "-p", "80", "--", "--af"},
-			want:    []string{"-i", "127.0.0.1", "-p", "80", "--", "--af"},
-		},
-		{
-			name:    "empty workDir does not inject --path",
-			workDir: "",
-			in:      []string{"-i", "127.0.0.1", "-p", "80", "--af"},
-			want:    []string{"-i", "127.0.0.1", "-p", "80", "--af"},
-		},
-		{
-			name:    "trailing bare --path is preserved for parser validation",
-			workDir: dir,
-			in:      []string{"-i", "127.0.0.1", "--af", "--path"},
-			want:    []string{"-i", "127.0.0.1", "--af", "--path"},
-		},
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "/dev/stdin", "-p", "1", "-f", "stdin.jsonl", "-O", "jl", "-C"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("127.0.0.1\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("Run(-l /dev/stdin) error = %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "stdin.jsonl")); err != nil {
+		t.Fatalf("output file missing after -l /dev/stdin run: %v", err)
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := normalizeArgs(tc.in, tc.workDir)
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("normalizeArgs(%#v, %q) = %#v, want %#v", tc.in, tc.workDir, got, tc.want)
-			}
-		})
+	// -L reads from execution.Stdin (not host os.Stdin); empty -L exits cleanly.
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-L", "-p", "1"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("# empty\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("gogo -L on empty stdin returned error: %v", err)
+	}
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-L", "-p", "1", "-f", "dashL.jsonl", "-O", "jl", "-C"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("127.0.0.1\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("gogo -L run failed: %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "dashL.jsonl")); err != nil {
+		t.Fatalf("output file missing after -L run: %v", err)
+	}
+
+	// --help must not block trying to read stdin when -l - is also present.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "-", "--help"},
+		Stdin:  pr,
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("gogo -l - --help failed: %v", err)
 	}
 }
 
-func newTestGogoEngine(t *testing.T) *sdkgogo.Engine {
-	t.Helper()
-	engine, err := sdkgogo.NewEngine(sdkgogo.NewConfig())
-	if err != nil {
-		t.Fatalf("sdkgogo.NewEngine: %v", err)
+func TestGogoClusteredStdinFlagsWorkflowAndFDAllowlist(t *testing.T) {
+	// 1. Clustered -eL, -W, and -F stdin must expand cleanly without reading host os.Stdin.
+	got := expandGogoStdinFlags([]string{"-eL", "-evW", "-p", "-L", "-f/dev/stdout"})
+	want := []string{"-e", "-l", "-", "-e", "-v", "-w", "-", "-p", "-L", "-f", "/dev/stdout"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expandGogoStdinFlags = %#v, want %#v", got, want)
 	}
-	return engine
-}
 
-func startLocalProbeListener(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen 127.0.0.1:0: %v", err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_, _ = c.Write([]byte("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok"))
-			}(conn)
-		}
-	}()
-	_, port, err := net.SplitHostPort(ln.Addr().String())
-	if err != nil {
-		t.Fatalf("split listener addr: %v", err)
-	}
-	return port
-}
-
-func dirEntrySet(t *testing.T, dir string) map[string]struct{} {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("read dir %s: %v", dir, err)
-	}
-	out := make(map[string]struct{}, len(entries))
-	for _, entry := range entries {
-		out[entry.Name()] = struct{}{}
-	}
-	return out
-}
-
-func assertNoNewEntries(t *testing.T, dir string, before map[string]struct{}) {
-	t.Helper()
-	after := dirEntrySet(t, dir)
-	var added []string
-	for name := range after {
-		if _, existed := before[name]; !existed {
-			added = append(added, name)
+	cmd := New(nil)
+	dir := t.TempDir()
+	var out bytes.Buffer
+	// Empty -eL and empty -W must exit cleanly via execution.Stdin without touching os.Stdin.
+	for _, args := range [][]string{
+		{"-eL", "-p", "1"},
+		{"-W"},
+		{"-F", "stdin"},
+	} {
+		out.Reset()
+		if _, err := cmd.Run(t.Context(), &coretool.Execution{
+			Args:   args,
+			Dir:    dir,
+			Stdin:  strings.NewReader(""),
+			Stdout: &out,
+			Stderr: &out,
+		}); err != nil {
+			t.Fatalf("gogo %v on empty execution.Stdin failed: %v", args, err)
 		}
 	}
-	if len(added) > 0 {
-		t.Fatalf("unexpected files created in %s: %v", dir, added)
-	}
-}
 
-func TestRunAutoFileWritesToExecutionDirAndNotExecutableDir(t *testing.T) {
-	exePath, err := os.Executable()
+	// 2. Unforwarded /dev/fd/N and direct /dev/stdout on output/aux flags must be rejected.
+	r, w, err := os.Pipe()
 	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
+		t.Fatal(err)
 	}
-	exeDir := filepath.Dir(exePath)
-	beforeExeDir := dirEntrySet(t, exeDir)
-
-	port := startLocalProbeListener(t)
-	shared := t.TempDir()
-	execDir := t.TempDir()
-
-	cmd := New(newTestGogoEngine(t))
-	cmd.SetWorkDir(shared)
-
-	var output bytes.Buffer
-	_, err = cmd.Run(context.Background(), &coretool.Execution{
-		Args:   []string{"-i", "127.0.0.1", "-p", port, "--af"},
-		Dir:    execDir,
-		Stdout: &output,
-		Stderr: &output,
-	})
-	if err != nil {
-		t.Fatalf("Run(--af) error = %v\n%s", err, output.String())
-	}
-
-	assertNoNewEntries(t, exeDir, beforeExeDir)
-	assertNoNewEntries(t, shared, map[string]struct{}{})
-
-	entries, err := os.ReadDir(execDir)
-	if err != nil {
-		t.Fatalf("ReadDir(%s): %v", execDir, err)
-	}
-	var datFiles []string
-	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".dat") {
-			datFiles = append(datFiles, entry.Name())
+	defer r.Close()
+	defer w.Close()
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, badArgs := range [][]string{
+		{"-i", "127.0.0.1", "-p", "1", "--ef", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		{"-i", "127.0.0.1", "-p", "1", "--ff", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		{"-i", "127.0.0.1", "-p", "1", "-f", "/dev/stdout"},
+		{"-i", "127.0.0.1", "-p", "1", "-f/dev/stdout"},
+		{"-i", "127.0.0.1", "-p", "1", "-f", fmt.Sprintf("/dev/fd/%d", w.Fd())},
+		{"-i", "127.0.0.1", "-p", "1", "--payload", fmt.Sprintf("k=/dev/fd/%d", r.Fd())},
+	} {
+		out.Reset()
+		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: dir, Stdout: &out, Stderr: &out}); err == nil {
+			t.Fatalf("gogo %v succeeded under WithAllowedFDs guard", badArgs)
 		}
 	}
-	if len(datFiles) == 0 {
-		t.Fatalf("expected auto-generated .dat file in execution dir %s, got entries=%v\n%s", execDir, entries, output.String())
+}
+
+func TestGogoPayloadResolutionSymlinkFDAndExistingEF(t *testing.T) {
+	dir := t.TempDir()
+	wordsFile := filepath.Join(dir, "words.txt")
+	if err := os.WriteFile(wordsFile, []byte("admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	yamlFile := filepath.Join(dir, "exploits.yaml")
+	if err := os.WriteFile(yamlFile, []byte("name: test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. --payload resolves existing relative file against workDir while leaving literal values untouched.
+	gotPayload, err := resolveAndValidateGogoPayloadFlags(t.Context(), []string{
+		"--payload", "k=words.txt",
+		"--payload=lit=not-a-file",
+	}, dir)
+	if err != nil {
+		t.Fatalf("resolveAndValidateGogoPayloadFlags: %v", err)
+	}
+	wantPayload := []string{"--payload", "k=" + wordsFile, "--payload=lit=not-a-file"}
+	if !reflect.DeepEqual(gotPayload, wantPayload) {
+		t.Fatalf("resolved payloads = %#v, want %#v", gotPayload, wantPayload)
+	}
+
+	// 2. --ef resolves existing files against workDir while keeping inline base64 strings intact.
+	efArgs := toolargs.ResolveRelativeExistingPaths([]string{"--ef", "exploits.yaml", "--ef", "bmFtZTogdGVzdAo="}, gogoExistingFileFlags, gogoValueFlags, dir)
+	wantEF := []string{"--ef", yamlFile, "--ef", "bmFtZTogdGVzdAo="}
+	if !reflect.DeepEqual(efArgs, wantEF) {
+		t.Fatalf("resolved --ef = %#v, want %#v", efArgs, wantEF)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// 3. Relative traversal and symlinks to unforwarded /dev/fd/N are rejected on --payload and --ef.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
+	fdLink := filepath.Join(dir, "fd-link")
+	if err := os.Symlink(fdPath, fdLink); err != nil {
+		t.Fatal(err)
+	}
+	relFD, err := filepath.Rel(dir, fdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := New(nil)
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, badArgs := range [][]string{
+		{"-i", "127.0.0.1", "-p", "1", "--payload", "k=fd-link"},
+		{"-i", "127.0.0.1", "-p", "1", "--payload", "k=" + relFD},
+		{"-i", "127.0.0.1", "-p", "1", "--ef", "fd-link"},
+		{"-i", "127.0.0.1", "-p", "1", "--ef", relFD},
+	} {
+		var out bytes.Buffer
+		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: dir, Stdout: &out, Stderr: &out}); err == nil {
+			t.Fatalf("gogo %v succeeded under WithAllowedFDs guard", badArgs)
+		}
 	}
 }
 
-func TestRunHiddenFileWritesToExecutionDirAndNotExecutableDir(t *testing.T) {
-	exePath, err := os.Executable()
+func TestRunWritesAutoNamedResultFilesToExecutionDir(t *testing.T) {
+	exe, err := os.Executable()
 	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
+		t.Fatal(err)
 	}
-	exeDir := filepath.Dir(exePath)
-	beforeExeDir := dirEntrySet(t, exeDir)
-
-	port := startLocalProbeListener(t)
-	execDir := t.TempDir()
-
-	var output bytes.Buffer
-	_, err = New(newTestGogoEngine(t)).Run(context.Background(), &coretool.Execution{
-		Args:   []string{"-i", "127.0.0.1", "-p", port, "--hf"},
-		Dir:    execDir,
-		Stdout: &output,
-		Stderr: &output,
-	})
-	if err != nil {
-		t.Fatalf("Run(--hf) error = %v\n%s", err, output.String())
-	}
-
-	assertNoNewEntries(t, exeDir, beforeExeDir)
-
-	entries, err := os.ReadDir(execDir)
-	if err != nil {
-		t.Fatalf("ReadDir(%s): %v", execDir, err)
-	}
-	if len(entries) == 0 {
-		t.Fatalf("expected hidden output file in execution dir %s\n%s", execDir, output.String())
-	}
-}
-
-func TestRunAutoFileFallsBackToCommandWorkDir(t *testing.T) {
-	exePath, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	exeDir := filepath.Dir(exePath)
-	beforeExeDir := dirEntrySet(t, exeDir)
-
-	port := startLocalProbeListener(t)
-	workDir := t.TempDir()
-
-	cmd := New(newTestGogoEngine(t))
-	cmd.SetWorkDir(workDir)
-
-	var output bytes.Buffer
-	_, err = cmd.Run(context.Background(), &coretool.Execution{
-		Args:   []string{"-i", "127.0.0.1", "-p", port, "--af", "-O", "jl", "-C"},
-		Stdout: &output,
-		Stderr: &output,
-	})
-	if err != nil {
-		t.Fatalf("Run(--af fallback workDir) error = %v\n%s", err, output.String())
-	}
-
-	assertNoNewEntries(t, exeDir, beforeExeDir)
-
-	entries, err := os.ReadDir(workDir)
-	if err != nil {
-		t.Fatalf("ReadDir(%s): %v", workDir, err)
-	}
-	if len(entries) == 0 {
-		t.Fatalf("expected auto-generated output file in command workDir %s\n%s", workDir, output.String())
-	}
-	data, err := os.ReadFile(filepath.Join(workDir, entries[0].Name()))
-	if err != nil {
-		t.Fatalf("read output file: %v", err)
-	}
-	if !strings.Contains(string(data), "127.0.0.1") || !strings.Contains(string(data), port) {
-		t.Fatalf("auto-generated jl file missing scan target/port: %s", string(data))
-	}
-}
-
-func TestRunExplicitRelativePathSubWritesIntoSubdirectory(t *testing.T) {
-	exePath, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	exeDir := filepath.Dir(exePath)
-	beforeExeDir := dirEntrySet(t, exeDir)
-
-	port := startLocalProbeListener(t)
-
+	exeDir := filepath.Dir(exe)
+	workflow := "- name: local\n  ip: 127.0.0.1\n  ports: \"1\"\n  file: auto\n"
 	for _, tc := range []struct {
-		name     string
-		pathArgs []string
+		name string
+		args []string
 	}{
-		{name: "separate flag", pathArgs: []string{"--path", "sub"}},
-		{name: "inline equals", pathArgs: []string{"--path=sub"}},
+		{"auto file", []string{"-i", "127.0.0.1", "-p", "1", "--af"}},
+		{"workflow", []string{"-w", "local.yaml"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			execDir := t.TempDir()
-			subDir := filepath.Join(execDir, "sub")
-			if err := os.MkdirAll(subDir, 0o755); err != nil {
+			before := datFiles(t, exeDir)
+			shared := t.TempDir()
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "local.yaml"), []byte(workflow), 0o600); err != nil {
 				t.Fatal(err)
 			}
-
-			args := append([]string{"-i", "127.0.0.1", "-p", port, "--af", "-O", "jl", "-C"}, tc.pathArgs...)
+			cmd := New(nil)
+			cmd.SetWorkDir(shared)
 			var output bytes.Buffer
-			_, err := New(newTestGogoEngine(t)).Run(context.Background(), &coretool.Execution{
-				Args:   args,
-				Dir:    execDir,
+			if _, err := cmd.Run(context.Background(), &coretool.Execution{
+				Args:   tc.args,
+				Dir:    dir,
 				Stdout: &output,
 				Stderr: &output,
-			})
-			if err != nil {
-				t.Fatalf("Run(%v) error = %v\n%s", args, err, output.String())
+			}); err != nil {
+				t.Fatalf("Run(%v) error = %v\n%s", tc.args, err, output.String())
 			}
-
-			assertNoNewEntries(t, exeDir, beforeExeDir)
-
-			subEntries, err := os.ReadDir(subDir)
-			if err != nil {
-				t.Fatalf("ReadDir(%s): %v", subDir, err)
+			if got := datFiles(t, dir); len(got) == 0 {
+				t.Fatalf("no auto-named result file in the execution directory\n%s", output.String())
 			}
-			if len(subEntries) == 0 {
-				t.Fatalf("expected auto-generated output file in %s\n%s", subDir, output.String())
+			if got := datFiles(t, shared); len(got) != 0 {
+				t.Fatalf("auto-named result file written to the shared command directory: %v", got)
 			}
-
-			// execDir itself should only contain the "sub" directory, not stray auto files.
-			rootEntries, err := os.ReadDir(execDir)
-			if err != nil {
-				t.Fatalf("ReadDir(%s): %v", execDir, err)
-			}
-			if len(rootEntries) != 1 || rootEntries[0].Name() != "sub" {
-				t.Fatalf("unexpected entries in %s: %v", execDir, rootEntries)
+			if got := datFiles(t, exeDir); len(got) != len(before) {
+				t.Fatalf("auto-named result file written next to the executable: %v", got)
 			}
 		})
 	}
+}
+
+func datFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, ".*.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return matches
 }

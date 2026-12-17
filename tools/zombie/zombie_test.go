@@ -3,11 +3,15 @@ package zombie
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
@@ -60,7 +64,7 @@ func TestResolveRelativePathsOnlyRewritesZombieFileFlags(t *testing.T) {
 		"--gogo=more-gogo.json",
 		"-f", "out.json",
 		"--file=more-out.json",
-	}, zombieFileFlags, dir)
+	}, zombieFileFlags, zombieValueFlags, dir)
 	want := []string{
 		"-l",
 		"-o", "string",
@@ -98,5 +102,100 @@ func TestEnsureOutputDrain(t *testing.T) {
 	explicit := []string{"-i", "127.0.0.1:6379", "--file", "results.json"}
 	if got := ensureOutputDrain(explicit); !reflect.DeepEqual(got, explicit) {
 		t.Fatalf("explicit output changed: %#v", got)
+	}
+}
+
+func TestRunHandlesEmptyStreamInputAndNonBlockingHelp(t *testing.T) {
+	cmd := New(nil)
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-I", "-"},
+		Stdin:  strings.NewReader("# comment only\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("zombie -I - on empty stdin returned error: %v", err)
+	}
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-I", "-", "--help"},
+		Stdin:  pr,
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("zombie -I - --help failed: %v", err)
+	}
+}
+
+func TestZombieEmptyAuxiliaryStreamHelpValueBoundaryAndFDGuard(t *testing.T) {
+	// 1. Empty auxiliary -U stream must materialize a 0-byte user file rather than
+	// omitting -U and falling back to zombie's built-in default user dictionary.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var conns atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			_ = c.Close()
+		}
+	}()
+
+	cmd := New(nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	_, _ = cmd.Run(ctx, &coretool.Execution{
+		Args:   []string{"-i", ln.Addr().String(), "-s", "ssh", "--no-honeypot", "-U", "-", "-p", "secret", "-t", "1"},
+		Stdin:  strings.NewReader("# comment only\n"),
+		Stdout: &out,
+		Stderr: &out,
+	})
+	if got := conns.Load(); got != 0 {
+		t.Fatalf("zombie -U - --no-honeypot with empty stdin made %d TCP connection(s) (fell back to default usernames)", got)
+	}
+
+	// 2. -p -h treats "-h" as password value, not help flag.
+	if toolargs.HasHelpFlag([]string{"-i", "127.0.0.1:22", "-s", "ssh", "-p", "-h"}, zombieValueFlags) {
+		t.Fatal("HasHelpFlag misclassified value of -p (-h) as help")
+	}
+
+	// 3. Unforwarded /dev/fd/N and /dev/stdout on non-stream file flags are rejected.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
+	restrictedCtx := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, args := range [][]string{
+		{"-i", "127.0.0.1:22", "-s", "ssh", "-d", fdPath},
+		{"-i", "127.0.0.1:22", "-s", "ssh", "-f", fdPath},
+		{"-i", "127.0.0.1:22", "-s", "ssh", "--userrule", fdPath},
+		{"-i", "127.0.0.1:22", "-s", "ssh", "-f", "/dev/stdout"},
+	} {
+		out.Reset()
+		_, runErr := cmd.Run(restrictedCtx, &coretool.Execution{
+			Args:   args,
+			Stdout: &out,
+			Stderr: &out,
+		})
+		if runErr == nil {
+			t.Fatalf("zombie %v succeeded unexpectedly under restricted FD allowlist", args)
+		}
 	}
 }
