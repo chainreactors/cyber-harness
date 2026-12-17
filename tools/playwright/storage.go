@@ -364,9 +364,9 @@ func (c *Command) execStateSave(ctx context.Context, args []string) (string, err
 	if err != nil {
 		return "", err
 	}
-	outPath := resolvePath(c.workDir, args[1])
+	outPath := c.resolveExecPath(ctx, args[1])
 	return sess.withPage(ctx, func(page *rod.Page) (string, error) {
-		if err := saveStorageState(page, outPath); err != nil {
+		if err := saveStorageState(ctx, page, outPath); err != nil {
 			return "", fmt.Errorf("playwright state-save: %w", err)
 		}
 		return fmt.Sprintf("State saved: %s", outPath), nil
@@ -381,9 +381,9 @@ func (c *Command) execStateLoad(ctx context.Context, args []string) (string, err
 	if err != nil {
 		return "", err
 	}
-	inPath := resolvePath(c.workDir, args[1])
+	inPath := c.resolveExecPath(ctx, args[1])
 	return sess.withPage(ctx, func(page *rod.Page) (string, error) {
-		if err := loadStorageState(page, inPath); err != nil {
+		if err := loadStorageState(ctx, page, inPath); err != nil {
 			return "", fmt.Errorf("playwright state-load: %w", err)
 		}
 		return fmt.Sprintf("State loaded: %s", inPath), nil

@@ -1,6 +1,8 @@
 package katana
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,6 +31,7 @@ import (
 	"github.com/projectdiscovery/katana/pkg/engine/standard"
 	katanaoutput "github.com/projectdiscovery/katana/pkg/output"
 	katanatypes "github.com/projectdiscovery/katana/pkg/types"
+	timeutil "github.com/projectdiscovery/utils/time"
 	urlutil "github.com/projectdiscovery/utils/url"
 )
 
@@ -138,18 +141,25 @@ Examples:
 
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("katana", &err)
-	args := execution.Args
-	args = c.resolveRelativePaths(args)
-
-	if toolargs.BoolFlagEnabled(args, "--debug") {
+	workDir := c.ExecutionDir(ctx, execution.Dir)
+	options, usedStreamList, err := parseKatanaFlags(ctx, execution.Args, workDir, execution.Stdin)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(execution.Stdout, c.Usage()+"\n")
+			return nil, nil
+		}
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("katana: %w", ctx.Err())
+		}
+		return nil, fmt.Errorf("katana: %w", err)
+	}
+	if options.Debug {
 		restoreDebug := telemetry.ActivateDebug(c.Logger)
 		defer restoreDebug()
 		c.Logger.Debugf("katana debug enabled")
 	}
-
-	options, err := readFlags(args)
-	if err != nil {
-		return nil, fmt.Errorf("katana: %w", err)
+	if usedStreamList && len(options.URLs) == 0 {
+		return nil, nil
 	}
 
 	// Force agent-friendly defaults.
@@ -238,8 +248,14 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 
 	// Write collected results. An input that failed is reported after the
 	// results it did produce, so a partly readable crawl still yields them.
-	for _, line := range collector.lines() {
+	lines := collector.lines()
+	for _, line := range lines {
 		fmt.Fprint(execution.Stdout, string(line)+"\n")
+	}
+	if options.OutputFile != "" && options.OutputFile != "-" && !toolargs.IsStdoutPath(options.OutputFile) {
+		if err := writeKatanaOutputFile(ctx, options.OutputFile, lines, execution.Stdout, execution.Stderr); err != nil {
+			return nil, fmt.Errorf("katana: %w", err)
+		}
 	}
 	if total := collector.errors.Total(); total > 0 && execution.Stderr != nil {
 		fmt.Fprintf(execution.Stderr, "[katana] %d request errors (samples: %s)\n", total, strings.Join(collector.errors.Items(), "; "))
@@ -248,6 +264,40 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		return nil, fmt.Errorf("katana: %w", errors.Join(failed...))
 	}
 	return nil, nil
+}
+
+func writeKatanaOutputFile(ctx context.Context, path string, lines [][]byte, stdout, stderr io.Writer) error {
+	if !toolargs.IsStreamInputPath(path, true) {
+		clean := filepath.Clean(path)
+		if dir := filepath.Dir(clean); dir != "." && dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return fmt.Errorf("create output directory: %w", err)
+			}
+		}
+	}
+	w, err := toolargs.OpenOutput(ctx, path, false, stdout, stderr)
+	if err != nil {
+		return fmt.Errorf("open output %q: %w", path, err)
+	}
+	var werr error
+	for _, line := range lines {
+		if _, err := w.Write(line); err != nil {
+			werr = err
+			break
+		}
+		if _, err := w.Write([]byte{'\n'}); err != nil {
+			werr = err
+			break
+		}
+	}
+	cerr := w.Close()
+	if werr != nil {
+		return fmt.Errorf("write output %q: %w", path, werr)
+	}
+	if cerr != nil {
+		return fmt.Errorf("close output %q: %w", path, cerr)
+	}
+	return nil
 }
 
 type browserDiscoverer func() (browserutil.Binary, error)
@@ -281,141 +331,395 @@ func configureBrowserOptionsWith(options *katanatypes.Options, discover browserD
 	return nil
 }
 
-// readFlags mirrors the crawler-relevant subset of katana's CLI using goflags.
-// Process-level commands such as update, health-check, and pprof are omitted.
+// readFlags parses katana CLI arguments without reading host os.Args or
+// touching external config files. Used directly by unit tests.
 func readFlags(args []string) (*katanatypes.Options, error) {
-	options := &katanatypes.Options{}
+	options, _, err := parseKatanaFlags(context.Background(), args, "", nil)
+	return options, err
+}
 
-	flagSet := goflags.NewFlagSet()
-	flagSet.CommandLine = flag.NewFlagSet("katana", flag.ContinueOnError)
-	flagSet.SetDescription("Katana is a fast crawler focused on execution in automation pipelines.")
+type katanaRawFileSlices struct {
+	urls         []string
+	resolvers    []string
+	headers      []string
+	headlessOpts []string
+	scope        []string
+	outOfScope   []string
+	matchRegex   []string
+	filterRegex  []string
+}
+
+// parseKatanaFlags mirrors the crawler-relevant subset of katana's CLI using an
+// isolated stdlib flag.FlagSet. Using flag.FlagSet directly avoids
+// projectdiscovery/goflags's os.Args[1:] fallback on empty args, global
+// unsynchronized optionMap mutations, config-file side effects, and swallowed
+// help/parse errors.
+func parseKatanaFlags(ctx context.Context, args []string, workDir string, stdin io.Reader) (*katanatypes.Options, bool, error) {
+	options := &katanatypes.Options{}
+	raw := &katanaRawFileSlices{}
+
+	kf := newKatanaFlagSet()
 
 	// Input
-	flagSet.CreateGroup("input", "Input",
-		flagSet.StringSliceVarP(&options.URLs, "list", "u", nil, "target url / list to crawl", goflags.FileCommaSeparatedStringSliceOptions),
-		flagSet.StringVar(&options.Resume, "resume", "", "resume scan using resume.cfg"),
-		flagSet.StringSliceVarP(&options.Exclude, "exclude", "e", nil, "exclude host matching specified filter", goflags.CommaSeparatedStringSliceOptions),
-	)
+	kf.fileSliceVar(&raw.urls, "list", "u", "target url / list to crawl")
+	kf.stringVar(&options.Resume, "resume", "", "", "resume scan using resume.cfg")
+	kf.sliceVar(&options.Exclude, "exclude", "e", "exclude host matching specified filter", goflags.CommaSeparatedStringSliceOptions)
 
 	// Configuration
-	flagSet.CreateGroup("config", "Configuration",
-		flagSet.StringSliceVarP(&options.Resolvers, "resolvers", "r", nil, "list of custom resolver", goflags.FileCommaSeparatedStringSliceOptions),
-		flagSet.IntVarP(&options.MaxDepth, "depth", "d", 3, "maximum depth to crawl"),
-		flagSet.BoolVarP(&options.ScrapeJSResponses, "js-crawl", "jc", false, "enable endpoint parsing / crawling in javascript file"),
-		flagSet.BoolVarP(&options.ScrapeJSLuiceResponses, "jsluice", "jsl", false, "enable jsluice parsing in javascript file"),
-		flagSet.DurationVarP(&options.CrawlDuration, "crawl-duration", "ct", 0, "maximum duration to crawl the target for"),
-		flagSet.EnumVarP(&options.KnownFiles, "known-files", "kf", goflags.EnumVariable(0), "enable crawling of known files (all,robotstxt,sitemapxml)", goflags.AllowdTypes{
-			"":           goflags.EnumVariable(0),
-			"all":        goflags.EnumVariable(1),
-			"robotstxt":  goflags.EnumVariable(2),
-			"sitemapxml": goflags.EnumVariable(3),
-		}),
-		flagSet.IntVarP(&options.BodyReadSize, "max-response-size", "mrs", defaultBodyReadSize, "maximum response size to read"),
-		flagSet.IntVar(&options.Timeout, "timeout", 10, "time to wait for request in seconds"),
-		flagSet.IntVar(&options.TimeStable, "time-stable", 1, "time to wait until page is stable in seconds"),
-		flagSet.BoolVarP(&options.AutomaticFormFill, "automatic-form-fill", "aff", false, "enable automatic form filling"),
-		flagSet.BoolVarP(&options.FormExtraction, "form-extraction", "fx", false, "extract form elements in jsonl output"),
-		flagSet.IntVar(&options.Retries, "retry", 1, "number of times to retry the request"),
-		flagSet.StringVar(&options.Proxy, "proxy", "", "http/socks5 proxy to use"),
-		flagSet.BoolVarP(&options.TechDetect, "tech-detect", "td", false, "enable technology detection"),
-		flagSet.StringSliceVarP(&options.CustomHeaders, "headers", "H", nil, "custom header/cookie in header:value format", goflags.FileStringSliceOptions),
-		flagSet.StringVarP(&options.FormConfig, "form-config", "fc", "", "path to custom form configuration file"),
-		flagSet.StringVarP(&options.FieldConfig, "field-config", "flc", "", "path to custom field configuration file"),
-		flagSet.StringVarP(&options.Strategy, "strategy", "s", "depth-first", "Visit strategy (depth-first, breadth-first)"),
-		flagSet.BoolVarP(&options.IgnoreQueryParams, "ignore-query-params", "iqp", false, "ignore crawling same path with different query-param values"),
-		flagSet.BoolVarP(&options.FilterSimilar, "filter-similar", "fsu", false, "filter crawling of similar looking URLs"),
-		flagSet.IntVarP(&options.FilterSimilarThreshold, "filter-similar-threshold", "fst", 10, "filter similar threshold"),
-		flagSet.BoolVarP(&options.TlsImpersonate, "tls-impersonate", "tlsi", false, "enable tls randomization"),
-		flagSet.BoolVarP(&options.DisableRedirects, "disable-redirects", "dr", false, "disable following redirects"),
-		flagSet.BoolVarP(&options.PathClimb, "path-climb", "pc", false, "enable path climb"),
-		flagSet.BoolVarP(&options.KnowledgeBase, "knowledge-base", "kb", false, "enable knowledge base classification"),
-		flagSet.BoolVar(&options.Secrets, "kb-secrets", false, "enable secrets extractor in the knowledge base"),
-		flagSet.BoolVar(&options.ValidateSecrets, "kb-validate-secrets", false, "validate detected secrets against their provider (sends live API calls)"),
-		flagSet.BoolVar(&options.Endpoints, "kb-endpoints", false, "enable endpoints extractor"),
-		flagSet.IntVarP(&options.MaxDomainPages, "max-domain-pages", "mdp", 0, "max pages per domain"),
-	)
+	kf.fileSliceVar(&raw.resolvers, "resolvers", "r", "list of custom resolver")
+	kf.intVar(&options.MaxDepth, "depth", "d", 3, "maximum depth to crawl")
+	kf.boolVar(&options.ScrapeJSResponses, "js-crawl", "jc", false, "enable endpoint parsing / crawling in javascript file")
+	kf.boolVar(&options.ScrapeJSLuiceResponses, "jsluice", "jsl", false, "enable jsluice parsing in javascript file")
+	kf.durationVar(&options.CrawlDuration, "crawl-duration", "ct", 0, "maximum duration to crawl the target for")
+	kf.enumVar(&options.KnownFiles, "known-files", "kf", "", "enable crawling of known files (all,robotstxt,sitemapxml)", "", "all", "robotstxt", "sitemapxml")
+	kf.intVar(&options.BodyReadSize, "max-response-size", "mrs", defaultBodyReadSize, "maximum response size to read")
+	kf.intVar(&options.Timeout, "timeout", "", 10, "time to wait for request in seconds")
+	kf.intVar(&options.TimeStable, "time-stable", "", 1, "time to wait until page is stable in seconds")
+	kf.boolVar(&options.AutomaticFormFill, "automatic-form-fill", "aff", false, "enable automatic form filling")
+	kf.boolVar(&options.FormExtraction, "form-extraction", "fx", false, "extract form elements in jsonl output")
+	kf.intVar(&options.Retries, "retry", "", 1, "number of times to retry the request")
+	kf.stringVar(&options.Proxy, "proxy", "", "", "http/socks5 proxy to use")
+	kf.boolVar(&options.TechDetect, "tech-detect", "td", false, "enable technology detection")
+	kf.fileSliceVar(&raw.headers, "headers", "H", "custom header/cookie in header:value format")
+	kf.stringVar(&options.FormConfig, "form-config", "fc", "", "path to custom form configuration file")
+	kf.stringVar(&options.FieldConfig, "field-config", "flc", "", "path to custom field configuration file")
+	kf.stringVar(&options.Strategy, "strategy", "s", "depth-first", "Visit strategy (depth-first, breadth-first)")
+	kf.boolVar(&options.IgnoreQueryParams, "ignore-query-params", "iqp", false, "ignore crawling same path with different query-param values")
+	kf.boolVar(&options.FilterSimilar, "filter-similar", "fsu", false, "filter crawling of similar looking URLs")
+	kf.intVar(&options.FilterSimilarThreshold, "filter-similar-threshold", "fst", 10, "filter similar threshold")
+	kf.boolVar(&options.TlsImpersonate, "tls-impersonate", "tlsi", false, "enable tls randomization")
+	kf.boolVar(&options.DisableRedirects, "disable-redirects", "dr", false, "disable following redirects")
+	kf.boolVar(&options.PathClimb, "path-climb", "pc", false, "enable path climb")
+	kf.boolVar(&options.KnowledgeBase, "knowledge-base", "kb", false, "enable knowledge base classification")
+	kf.boolVar(&options.Secrets, "kb-secrets", "", false, "enable secrets extractor in the knowledge base")
+	kf.boolVar(&options.ValidateSecrets, "kb-validate-secrets", "", false, "validate detected secrets against their provider (sends live API calls)")
+	kf.boolVar(&options.Endpoints, "kb-endpoints", "", false, "enable endpoints extractor")
+	kf.intVar(&options.MaxDomainPages, "max-domain-pages", "mdp", 0, "max pages per domain")
 
 	// Headless
-	flagSet.CreateGroup("headless", "Headless",
-		flagSet.BoolVarP(&options.Headless, "headless", "hl", false, "enable headless crawling (experimental)"),
-		flagSet.BoolVarP(&options.HeadlessHybrid, "hybrid", "hh", false, "enable headless hybrid crawling (experimental)"),
-		flagSet.BoolVarP(&options.UseInstalledChrome, "system-chrome", "sc", false, "use local installed chrome browser"),
-		flagSet.BoolVarP(&options.ShowBrowser, "show-browser", "sb", false, "show the browser on the screen"),
-		flagSet.StringSliceVarP(&options.HeadlessOptionalArguments, "headless-options", "ho", nil, "start headless chrome with additional options", goflags.FileCommaSeparatedStringSliceOptions),
-		flagSet.BoolVarP(&options.HeadlessNoSandbox, "no-sandbox", "nos", false, "start headless chrome in --no-sandbox mode"),
-		flagSet.StringVarP(&options.ChromeDataDir, "chrome-data-dir", "cdd", "", "path to store chrome browser data"),
-		flagSet.StringVarP(&options.SystemChromePath, "system-chrome-path", "scp", "", "use specified chrome browser for headless crawling"),
-		flagSet.BoolVarP(&options.HeadlessNoIncognito, "no-incognito", "noi", false, "start headless chrome without incognito mode"),
-		flagSet.StringVarP(&options.ChromeWSUrl, "chrome-ws-url", "cwu", "", "use chrome browser instance at this debugger URL"),
-		flagSet.BoolVarP(&options.XhrExtraction, "xhr-extraction", "xhr", false, "extract xhr request url,method in jsonl output"),
-		flagSet.IntVarP(&options.MaxFailureCount, "max-failure-count", "mfc", 10, "maximum consecutive action failures before stopping"),
-		flagSet.BoolVarP(&options.EnableDiagnostics, "enable-diagnostics", "ed", false, "enable diagnostics"),
-		flagSet.StringVarP(&options.PageLoadStrategy, "page-load-strategy", "pls", "heuristic", "page load strategy (heuristic, load, domcontentloaded, networkidle, none)"),
-		flagSet.IntVarP(&options.DOMWaitTime, "dom-wait-time", "dwt", 5, "time in seconds to wait after domcontentloaded strategy"),
-		flagSet.StringVarP(&options.AuthCredentials, "auto-login", "al", "", "automatic login with username:password (headless only)"),
-	)
+	kf.boolVar(&options.Headless, "headless", "hl", false, "enable headless crawling (experimental)")
+	kf.boolVar(&options.HeadlessHybrid, "hybrid", "hh", false, "enable headless hybrid crawling (experimental)")
+	kf.boolVar(&options.UseInstalledChrome, "system-chrome", "sc", false, "use local installed chrome browser")
+	kf.boolVar(&options.ShowBrowser, "show-browser", "sb", false, "show the browser on the screen")
+	kf.fileSliceVar(&raw.headlessOpts, "headless-options", "ho", "start headless chrome with additional options")
+	kf.boolVar(&options.HeadlessNoSandbox, "no-sandbox", "nos", false, "start headless chrome in --no-sandbox mode")
+	kf.stringVar(&options.ChromeDataDir, "chrome-data-dir", "cdd", "", "path to store chrome browser data")
+	kf.stringVar(&options.SystemChromePath, "system-chrome-path", "scp", "", "use specified chrome browser for headless crawling")
+	kf.boolVar(&options.HeadlessNoIncognito, "no-incognito", "noi", false, "start headless chrome without incognito mode")
+	kf.stringVar(&options.ChromeWSUrl, "chrome-ws-url", "cwu", "", "use chrome browser instance at this debugger URL")
+	kf.boolVar(&options.XhrExtraction, "xhr-extraction", "xhr", false, "extract xhr request url,method in jsonl output")
+	kf.intVar(&options.MaxFailureCount, "max-failure-count", "mfc", 10, "maximum consecutive action failures before stopping")
+	kf.boolVar(&options.EnableDiagnostics, "enable-diagnostics", "ed", false, "enable diagnostics")
+	kf.stringVar(&options.PageLoadStrategy, "page-load-strategy", "pls", "heuristic", "page load strategy (heuristic, load, domcontentloaded, networkidle, none)")
+	kf.intVar(&options.DOMWaitTime, "dom-wait-time", "dwt", 5, "time in seconds to wait after domcontentloaded strategy")
+	kf.stringVar(&options.AuthCredentials, "auto-login", "al", "", "automatic login with username:password (headless only)")
 
 	// Scope
-	flagSet.CreateGroup("scope", "Scope",
-		flagSet.StringSliceVarP(&options.Scope, "crawl-scope", "cs", nil, "in scope url regex", goflags.FileCommaSeparatedStringSliceOptions),
-		flagSet.StringSliceVarP(&options.OutOfScope, "crawl-out-scope", "cos", nil, "out of scope url regex", goflags.FileCommaSeparatedStringSliceOptions),
-		flagSet.StringVarP(&options.FieldScope, "field-scope", "fs", "rdn", "pre-defined scope field (dn,rdn,fqdn) or custom regex"),
-		flagSet.BoolVarP(&options.NoScope, "no-scope", "ns", false, "disables host based default scope"),
-		flagSet.BoolVarP(&options.DisplayOutScope, "display-out-scope", "do", false, "display external endpoint from scoped crawling"),
-	)
+	kf.fileSliceVar(&raw.scope, "crawl-scope", "cs", "in scope url regex")
+	kf.fileSliceVar(&raw.outOfScope, "crawl-out-scope", "cos", "out of scope url regex")
+	kf.stringVar(&options.FieldScope, "field-scope", "fs", "rdn", "pre-defined scope field (dn,rdn,fqdn) or custom regex")
+	kf.boolVar(&options.NoScope, "no-scope", "ns", false, "disables host based default scope")
+	kf.boolVar(&options.DisplayOutScope, "display-out-scope", "do", false, "display external endpoint from scoped crawling")
 
 	// Filter
-	flagSet.CreateGroup("filter", "Filter",
-		flagSet.StringSliceVarP(&options.OutputMatchRegex, "match-regex", "mr", nil, "regex to match output url", goflags.FileStringSliceOptions),
-		flagSet.StringSliceVarP(&options.OutputFilterRegex, "filter-regex", "fr", nil, "regex to filter output url", goflags.FileStringSliceOptions),
-		flagSet.StringVarP(&options.Fields, "field", "f", "", "field to display in output"),
-		flagSet.StringVarP(&options.StoreFields, "store-field", "sf", "", "field to store in per-host output"),
-		flagSet.StringSliceVarP(&options.ExtensionsMatch, "extension-match", "em", nil, "match output for given extension", goflags.CommaSeparatedStringSliceOptions),
-		flagSet.StringSliceVarP(&options.ExtensionFilter, "extension-filter", "ef", nil, "filter output for given extension", goflags.CommaSeparatedStringSliceOptions),
-		flagSet.BoolVarP(&options.NoDefaultExtFilter, "no-default-ext-filter", "ndef", false, "remove default extensions from filter list"),
-		flagSet.StringVarP(&options.OutputMatchCondition, "match-condition", "mdc", "", "match response with dsl condition"),
-		flagSet.StringVarP(&options.OutputFilterCondition, "filter-condition", "fdc", "", "filter response with dsl condition"),
-		flagSet.BoolVarP(&options.DisableUniqueFilter, "disable-unique-filter", "duf", false, "disable duplicate content filtering"),
-		flagSet.BoolVarP(&options.PageContentSimilar, "page-content-similar", "pcs", false, "enable page content similarity filtering"),
-		flagSet.BoolVarP(&options.SimilarityDeduplication, "similarity-deduplication", "sdd", false, "alias for page-content-similar"),
-		flagSet.StringVarP(&options.PageContentSimilarMode, "page-content-similar-mode", "pcsm", "simhash", "similarity mode: simhash, tfidf, or bm25"),
-		flagSet.IntVarP(&options.PageContentSimilarDistance, "page-content-similar-distance", "pcsd", 3, "simhash maximum hamming distance"),
-		flagSet.StringVarP(&options.PageContentSimilarThresholdStr, "page-content-similar-threshold", "pcst", "0.85", "tfidf/bm25 minimum score"),
-		flagSet.IntVarP(&options.PageContentSimilarBudget, "page-content-similar-budget", "pcsn", 1, "pages to process per similarity cluster"),
-		flagSet.StringSliceVarP(&options.FilterPageType, "filter-page-type", "fpt", nil, "filter by page type", goflags.CommaSeparatedStringSliceOptions),
-	)
+	kf.fileSliceVar(&raw.matchRegex, "match-regex", "mr", "regex to match output url")
+	kf.fileSliceVar(&raw.filterRegex, "filter-regex", "fr", "regex to filter output url")
+	kf.stringVar(&options.Fields, "field", "f", "", "field to display in output")
+	kf.stringVar(&options.StoreFields, "store-field", "sf", "", "field to store in per-host output")
+	kf.sliceVar(&options.ExtensionsMatch, "extension-match", "em", "match output for given extension", goflags.CommaSeparatedStringSliceOptions)
+	kf.sliceVar(&options.ExtensionFilter, "extension-filter", "ef", "filter output for given extension", goflags.CommaSeparatedStringSliceOptions)
+	kf.boolVar(&options.NoDefaultExtFilter, "no-default-ext-filter", "ndef", false, "remove default extensions from filter list")
+	kf.stringVar(&options.OutputMatchCondition, "match-condition", "mdc", "", "match response with dsl condition")
+	kf.stringVar(&options.OutputFilterCondition, "filter-condition", "fdc", "", "filter response with dsl condition")
+	kf.boolVar(&options.DisableUniqueFilter, "disable-unique-filter", "duf", false, "disable duplicate content filtering")
+	kf.boolVar(&options.PageContentSimilar, "page-content-similar", "pcs", false, "enable page content similarity filtering")
+	kf.boolVar(&options.SimilarityDeduplication, "similarity-deduplication", "sdd", false, "alias for page-content-similar")
+	kf.stringVar(&options.PageContentSimilarMode, "page-content-similar-mode", "pcsm", "simhash", "similarity mode: simhash, tfidf, or bm25")
+	kf.intVar(&options.PageContentSimilarDistance, "page-content-similar-distance", "pcsd", 3, "simhash maximum hamming distance")
+	kf.stringVar(&options.PageContentSimilarThresholdStr, "page-content-similar-threshold", "pcst", "0.85", "tfidf/bm25 minimum score")
+	kf.intVar(&options.PageContentSimilarBudget, "page-content-similar-budget", "pcsn", 1, "pages to process per similarity cluster")
+	kf.sliceVar(&options.FilterPageType, "filter-page-type", "fpt", "filter by page type", goflags.CommaSeparatedStringSliceOptions)
 
 	// Rate-Limit
-	flagSet.CreateGroup("ratelimit", "Rate-Limit",
-		flagSet.IntVarP(&options.Concurrency, "concurrency", "c", 10, "number of concurrent fetchers"),
-		flagSet.IntVarP(&options.Parallelism, "parallelism", "p", 10, "number of concurrent inputs to process"),
-		flagSet.IntVarP(&options.Delay, "delay", "rd", 0, "request delay in seconds"),
-		flagSet.IntVarP(&options.RateLimit, "rate-limit", "rl", 150, "maximum requests per second"),
-		flagSet.IntVarP(&options.RateLimitMinute, "rate-limit-minute", "rlm", 0, "maximum requests per minute"),
-		flagSet.IntVarP(&options.HostRateLimit, "host-rate-limit", "hrl", 0, "maximum requests per second per host"),
-		flagSet.IntVarP(&options.HostRateLimitMinute, "host-rate-limit-minute", "hrlm", 0, "maximum requests per minute per host"),
-	)
+	kf.intVar(&options.Concurrency, "concurrency", "c", 10, "number of concurrent fetchers")
+	kf.intVar(&options.Parallelism, "parallelism", "p", 10, "number of concurrent inputs to process")
+	kf.intVar(&options.Delay, "delay", "rd", 0, "request delay in seconds")
+	kf.intVar(&options.RateLimit, "rate-limit", "rl", 150, "maximum requests per second")
+	kf.intVar(&options.RateLimitMinute, "rate-limit-minute", "rlm", 0, "maximum requests per minute")
+	kf.intVar(&options.HostRateLimit, "host-rate-limit", "hrl", 0, "maximum requests per second per host")
+	kf.intVar(&options.HostRateLimitMinute, "host-rate-limit-minute", "hrlm", 0, "maximum requests per minute per host")
 
 	// Output
-	flagSet.CreateGroup("output", "Output",
-		flagSet.StringVarP(&options.OutputFile, "output", "o", "", "file to write output to"),
-		flagSet.StringVarP(&options.OutputTemplate, "output-template", "ot", "", "custom output template"),
-		flagSet.BoolVarP(&options.StoreResponse, "store-response", "sr", false, "store http requests/responses"),
-		flagSet.StringVarP(&options.StoreResponseDir, "store-response-dir", "srd", "", "store responses to custom directory"),
-		flagSet.BoolVarP(&options.OmitRaw, "omit-raw", "or", false, "omit raw requests/responses from jsonl output"),
-		flagSet.BoolVarP(&options.OmitBody, "omit-body", "ob", false, "omit response body from jsonl output"),
-		flagSet.StringSliceVarP(&options.ExcludeOutputFields, "exclude-output-fields", "eof", nil, "exclude fields from jsonl output", goflags.CommaSeparatedStringSliceOptions),
-		flagSet.BoolVarP(&options.JSON, "jsonl", "j", false, "write output in jsonl format"),
-		flagSet.BoolVarP(&options.NoColors, "no-color", "nc", false, "disable output coloring"),
-		flagSet.BoolVar(&options.Silent, "silent", false, "display output only"),
-		flagSet.BoolVarP(&options.Verbose, "verbose", "v", false, "display verbose output"),
-		flagSet.BoolVar(&options.Debug, "debug", false, "display debug output"),
-	)
+	kf.stringVar(&options.OutputFile, "output", "o", "", "file to write output to")
+	kf.stringVar(&options.OutputTemplate, "output-template", "ot", "", "custom output template")
+	kf.boolVar(&options.StoreResponse, "store-response", "sr", false, "store http requests/responses")
+	kf.stringVar(&options.StoreResponseDir, "store-response-dir", "srd", "", "store responses to custom directory")
+	kf.boolVar(&options.OmitRaw, "omit-raw", "or", false, "omit raw requests/responses from jsonl output")
+	kf.boolVar(&options.OmitBody, "omit-body", "ob", false, "omit response body from jsonl output")
+	kf.sliceVar(&options.ExcludeOutputFields, "exclude-output-fields", "eof", "exclude fields from jsonl output", goflags.CommaSeparatedStringSliceOptions)
+	kf.boolVar(&options.JSON, "jsonl", "j", false, "write output in jsonl format")
+	kf.boolVar(&options.NoColors, "no-color", "nc", false, "disable output coloring")
+	kf.boolVar(&options.Silent, "silent", "", false, "display output only")
+	kf.boolVar(&options.Verbose, "verbose", "v", false, "display verbose output")
+	kf.boolVar(&options.Debug, "debug", "", false, "display debug output")
 
-	if err := flagSet.Parse(args...); err != nil {
-		return nil, err
+	if err := kf.fs.Parse(args); err != nil {
+		return nil, false, err
 	}
-	return options, nil
+	if kf.fs.NArg() > 0 {
+		return nil, false, fmt.Errorf("unexpected positional arguments: %s", strings.Join(kf.fs.Args(), " "))
+	}
+
+	usedStreamList, err := resolveKatanaOptions(ctx, options, raw, workDir, stdin)
+	if err != nil {
+		return nil, usedStreamList, err
+	}
+	return options, usedStreamList, nil
+}
+
+func resolveKatanaOptions(ctx context.Context, options *katanatypes.Options, raw *katanaRawFileSlices, workDir string, stdin io.Reader) (bool, error) {
+	// Resolve against workDir BEFORE validating so relative traversals such as
+	// ../../dev/fd/4 and workDir symlinks cannot bypass WithAllowedFDs.
+	for _, field := range []*string{
+		&options.Resume,
+		&options.FormConfig,
+		&options.FieldConfig,
+		&options.StoreResponseDir,
+		&options.ChromeDataDir,
+		&options.SystemChromePath,
+	} {
+		if *field == "" {
+			continue
+		}
+		*field = toolargs.ResolvePath(*field, workDir)
+		if err := toolargs.ValidateNonStreamPath(ctx, *field); err != nil {
+			return false, err
+		}
+	}
+	if options.OutputFile != "" {
+		options.OutputFile = toolargs.ResolvePath(options.OutputFile, workDir)
+		if err := toolargs.ValidateOutputPath(ctx, options.OutputFile); err != nil {
+			return false, err
+		}
+	}
+
+	stdin = toolargs.CacheStdin(stdin)
+
+	resolveSlice := func(dst *goflags.StringSlice, values []string, opts goflags.Options, allowBareDash bool) (bool, error) {
+		usedStream := false
+		for _, value := range values {
+			candidate := toolargs.ResolvePath(value, workDir)
+			if toolargs.IsStreamInputPath(candidate, allowBareDash) {
+				usedStream = true
+				data, err := toolargs.ReadInputBytes(ctx, candidate, stdin)
+				if err != nil {
+					return usedStream, err
+				}
+				items, err := parseStreamSliceBytes(data, opts, allowBareDash)
+				if err != nil {
+					return usedStream, err
+				}
+				*dst = append(*dst, items...)
+				continue
+			}
+			resolved := toolargs.ResolveExistingPath(value, workDir)
+			items, err := goflags.ToStringSlice(resolved, opts)
+			if err != nil {
+				return usedStream, err
+			}
+			*dst = append(*dst, items...)
+		}
+		return usedStream, nil
+	}
+
+	usedStreamList, err := resolveSlice(&options.URLs, raw.urls, goflags.FileCommaSeparatedStringSliceOptions, true)
+	if err != nil {
+		return usedStreamList, err
+	}
+	for _, spec := range []struct {
+		dst  *goflags.StringSlice
+		raw  []string
+		opts goflags.Options
+	}{
+		{&options.Resolvers, raw.resolvers, goflags.FileCommaSeparatedStringSliceOptions},
+		{&options.CustomHeaders, raw.headers, goflags.FileStringSliceOptions},
+		{&options.HeadlessOptionalArguments, raw.headlessOpts, goflags.FileCommaSeparatedStringSliceOptions},
+		{&options.Scope, raw.scope, goflags.FileCommaSeparatedStringSliceOptions},
+		{&options.OutOfScope, raw.outOfScope, goflags.FileCommaSeparatedStringSliceOptions},
+		{&options.OutputMatchRegex, raw.matchRegex, goflags.FileStringSliceOptions},
+		{&options.OutputFilterRegex, raw.filterRegex, goflags.FileStringSliceOptions},
+	} {
+		if _, err := resolveSlice(spec.dst, spec.raw, spec.opts, false); err != nil {
+			return usedStreamList, err
+		}
+	}
+	return usedStreamList, nil
+}
+
+func parseStreamSliceBytes(data []byte, opts goflags.Options, stripHashComments bool) ([]string, error) {
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	var out []string
+	for scanner.Scan() {
+		line := scanner.Text()
+		if stripHashComments {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			line = trimmed
+		}
+		if opts.Normalize != nil {
+			line = opts.Normalize(line)
+		}
+		if opts.IsEmpty != nil && opts.IsEmpty(line) {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out, scanner.Err()
+}
+
+type katanaFlagSet struct {
+	fs *flag.FlagSet
+}
+
+func newKatanaFlagSet() *katanaFlagSet {
+	fs := flag.NewFlagSet("katana", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return &katanaFlagSet{fs: fs}
+}
+
+func (k *katanaFlagSet) stringVar(dst *string, long, short, def, usage string) {
+	*dst = def
+	if short != "" {
+		k.fs.StringVar(dst, short, def, usage)
+	}
+	k.fs.StringVar(dst, long, def, usage)
+}
+
+func (k *katanaFlagSet) boolVar(dst *bool, long, short string, def bool, usage string) {
+	*dst = def
+	if short != "" {
+		k.fs.BoolVar(dst, short, def, usage)
+	}
+	k.fs.BoolVar(dst, long, def, usage)
+}
+
+func (k *katanaFlagSet) intVar(dst *int, long, short string, def int, usage string) {
+	*dst = def
+	if short != "" {
+		k.fs.IntVar(dst, short, def, usage)
+	}
+	k.fs.IntVar(dst, long, def, usage)
+}
+
+func (k *katanaFlagSet) durationVar(dst *time.Duration, long, short string, def time.Duration, usage string) {
+	*dst = def
+	val := (*katanaDurationValue)(dst)
+	if short != "" {
+		k.fs.Var(val, short, usage)
+	}
+	k.fs.Var(val, long, usage)
+}
+
+func (k *katanaFlagSet) enumVar(dst *string, long, short, def, usage string, allowed ...string) {
+	*dst = def
+	set := make(map[string]struct{}, len(allowed))
+	for _, a := range allowed {
+		set[a] = struct{}{}
+	}
+	val := &katanaEnumValue{dst: dst, allowed: set}
+	if short != "" {
+		k.fs.Var(val, short, usage)
+	}
+	k.fs.Var(val, long, usage)
+}
+
+func (k *katanaFlagSet) sliceVar(dst *goflags.StringSlice, long, short, usage string, opts goflags.Options) {
+	val := &katanaSliceValue{dst: dst, opts: opts}
+	if short != "" {
+		k.fs.Var(val, short, usage)
+	}
+	k.fs.Var(val, long, usage)
+}
+
+func (k *katanaFlagSet) fileSliceVar(dst *[]string, long, short, usage string) {
+	val := &katanaRawSliceValue{dst: dst}
+	if short != "" {
+		k.fs.Var(val, short, usage)
+	}
+	k.fs.Var(val, long, usage)
+}
+
+type katanaDurationValue time.Duration
+
+func (d *katanaDurationValue) Set(s string) error {
+	v, err := timeutil.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %w", s, err)
+	}
+	*d = katanaDurationValue(v)
+	return nil
+}
+
+func (d *katanaDurationValue) String() string { return (*time.Duration)(d).String() }
+
+type katanaEnumValue struct {
+	dst     *string
+	allowed map[string]struct{}
+}
+
+func (e *katanaEnumValue) Set(s string) error {
+	if _, ok := e.allowed[s]; !ok {
+		return fmt.Errorf("invalid value %q", s)
+	}
+	*e.dst = s
+	return nil
+}
+
+func (e *katanaEnumValue) String() string {
+	if e.dst == nil {
+		return ""
+	}
+	return *e.dst
+}
+
+type katanaSliceValue struct {
+	dst  *goflags.StringSlice
+	opts goflags.Options
+}
+
+func (s *katanaSliceValue) Set(v string) error {
+	items, err := goflags.ToStringSlice(v, s.opts)
+	if err != nil {
+		return err
+	}
+	*s.dst = append(*s.dst, items...)
+	return nil
+}
+
+func (s *katanaSliceValue) String() string {
+	if s.dst == nil {
+		return ""
+	}
+	return s.dst.String()
+}
+
+type katanaRawSliceValue struct {
+	dst *[]string
+}
+
+func (r *katanaRawSliceValue) Set(v string) error {
+	*r.dst = append(*r.dst, v)
+	return nil
+}
+
+func (r *katanaRawSliceValue) String() string {
+	if r.dst == nil {
+		return ""
+	}
+	return strings.Join(*r.dst, ",")
 }
 
 // validateOptions replicates essential checks from katana's internal/runner/options.go.
@@ -447,49 +751,6 @@ func validateOptions(options *katanatypes.Options) error {
 		options.StoreResponse = true
 	}
 	return nil
-}
-
-func (c *Command) resolveRelativePaths(args []string) []string {
-	if c.WorkDir == "" {
-		return args
-	}
-	out := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if key, value, ok := strings.Cut(arg, "="); ok && isFileFlag(key) {
-			out = append(out, key+"="+c.resolvePathArg(value))
-			continue
-		}
-		if isFileFlag(arg) {
-			out = append(out, arg)
-			if i+1 < len(args) {
-				i++
-				out = append(out, c.resolvePathArg(args[i]))
-			}
-			continue
-		}
-		out = append(out, arg)
-	}
-	return out
-}
-
-func (c *Command) resolvePathArg(value string) string {
-	if c.WorkDir == "" || value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") {
-		return value
-	}
-	return filepath.Join(c.WorkDir, value)
-}
-
-func isFileFlag(flag string) bool {
-	switch flag {
-	case "-list", "--list", "-o", "--output",
-		"-resume", "--resume",
-		"-fc", "--form-config",
-		"-flc", "--field-config",
-		"-elog", "--error-log":
-		return true
-	}
-	return false
 }
 
 // addSchemeIfNotExists replicates katana's internal/runner/executer.go helper.

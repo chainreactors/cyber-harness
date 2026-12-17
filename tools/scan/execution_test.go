@@ -23,12 +23,12 @@ import (
 func TestExecutionOnlyRejectsAIModesBeforeExecuting(t *testing.T) {
 	command := New(nil, WithExecutionOnly())
 	for _, args := range [][]string{{"--sniper"}, {"--verify", "on"}} {
-		_, err := command.execute(context.Background(), args, io.Discard)
+		_, err := command.execute(context.Background(), args, nil, io.Discard)
 		if err == nil || !strings.Contains(err.Error(), "AI modes are unavailable") {
 			t.Fatalf("%v: %v", args, err)
 		}
 	}
-	_, err := New(nil, WithExecutionOnly(), WithVerification("on", nil)).execute(t.Context(), nil, io.Discard)
+	_, err := New(nil, WithExecutionOnly(), WithVerification("on", nil)).execute(t.Context(), nil, nil, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "require a configured model") {
 		t.Fatalf("execution-only node ignored configured verification: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestVerificationPrecedenceAndEvidenceOnFailure(t *testing.T) {
 			if test.explicit != "" {
 				args = append(args, "--verify="+test.explicit)
 			}
-			out, err := command.execute(ctx, args, io.Discard)
+			out, err := command.execute(ctx, args, nil, io.Discard)
 			if test.failure == "" && err != nil {
 				t.Fatal(err)
 			}
@@ -145,13 +145,13 @@ func TestVerificationPrecedenceAndEvidenceOnFailure(t *testing.T) {
 func TestVerificationRejectsMissingModelAndRetiredValuesBeforeInput(t *testing.T) {
 	for _, value := range []string{"", "auto", "low", "medium", "high", "critical", "on"} {
 		command := New(nil)
-		_, err := command.execute(t.Context(), []string{"--verify=" + value}, io.Discard)
+		_, err := command.execute(t.Context(), []string{"--verify=" + value}, nil, io.Discard)
 		if err == nil || strings.Contains(err.Error(), "no input") {
 			t.Fatalf("%s reached input processing: %v", value, err)
 		}
 	}
 	for _, value := range []string{"off"} {
-		_, err := New(nil).execute(t.Context(), []string{"--verify=" + value}, io.Discard)
+		_, err := New(nil).execute(t.Context(), []string{"--verify=" + value}, nil, io.Discard)
 		if err == nil || !strings.Contains(err.Error(), "no input") {
 			t.Fatalf("%q: %v", value, err)
 		}

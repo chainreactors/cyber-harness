@@ -39,28 +39,34 @@ func detectShell() ShellInfo {
 }
 
 // findWin32Bash locates a native Win32 bash (Git Bash / MSYS2 / Scoop) while
-// skipping System32\bash.exe (WSL launcher) and WindowsApps stubs.
+// skipping System32\bash.exe (WSL launcher) and WindowsApps stubs, preferring
+// Git\usr\bin\bash.exe so POSIX coreutils (find/sort/awk/xargs) sit alongside it.
 func findWin32Bash() string {
 	var candidates []string
-	if p, err := exec.LookPath("bash.exe"); err == nil {
-		candidates = append(candidates, p)
-	}
 	if git, err := exec.LookPath("git.exe"); err == nil {
 		root := filepath.Dir(filepath.Dir(git))
 		candidates = append(candidates,
-			filepath.Join(root, "bin", "bash.exe"),
 			filepath.Join(root, "usr", "bin", "bash.exe"),
+			filepath.Join(root, "bin", "bash.exe"),
 		)
+	}
+	if p, err := exec.LookPath("bash.exe"); err == nil {
+		// If PATH points at Git\bin\bash.exe, prefer sibling Git\usr\bin\bash.exe.
+		if strings.EqualFold(filepath.Base(filepath.Dir(p)), "bin") {
+			usrBin := filepath.Join(filepath.Dir(filepath.Dir(p)), "usr", "bin", "bash.exe")
+			candidates = append(candidates, usrBin)
+		}
+		candidates = append(candidates, p)
 	}
 	for _, root := range []string{os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)"), os.Getenv("LOCALAPPDATA")} {
 		if root == "" {
 			continue
 		}
 		candidates = append(candidates,
-			filepath.Join(root, "Git", "bin", "bash.exe"),
 			filepath.Join(root, "Git", "usr", "bin", "bash.exe"),
-			filepath.Join(root, "Programs", "Git", "bin", "bash.exe"),
+			filepath.Join(root, "Git", "bin", "bash.exe"),
 			filepath.Join(root, "Programs", "Git", "usr", "bin", "bash.exe"),
+			filepath.Join(root, "Programs", "Git", "bin", "bash.exe"),
 		)
 	}
 	for _, path := range candidates {
@@ -94,52 +100,96 @@ func setRawCmdLine(cmd *exec.Cmd, cmdLine string) {
 	cmd.SysProcAttr.CmdLine = cmdLine
 }
 
+func posixToolDirs(shellBinary string) []string {
+	dir := filepath.Dir(shellBinary)
+	dirs := []string{dir}
+	// If shellBinary is ...\Git\bin\bash.exe, also include ...\Git\usr\bin so
+	// POSIX find/sort/awk/xargs beat C:\Windows\System32.
+	if strings.EqualFold(filepath.Base(dir), "bin") {
+		usrBin := filepath.Join(filepath.Dir(dir), "usr", "bin")
+		if info, err := os.Stat(usrBin); err == nil && info.IsDir() && !strings.EqualFold(filepath.Clean(usrBin), filepath.Clean(dir)) {
+			dirs = []string{usrBin, dir}
+		}
+	}
+	return dirs
+}
+
 func preparePOSIXShellEnv(shell ShellInfo, env []string) []string {
 	if shell.Binary == "" {
 		return env
 	}
 	env = mergeEnv(env, []string{"MSYS_NO_PATHCONV=1", "MSYS2_ARG_CONV_EXCL=*"})
-	// Place Win32 bash's bin dir immediately after CYBER_CMD_BIN_DIR (so our
-	// shims stay #1, while Win32 bash/sh/find/sort beat C:\Windows\System32's
-	// WSL bash.exe stub and Windows find.exe/sort.exe).
-	dir := filepath.Dir(shell.Binary)
+	// Place Win32 bash's usr\bin and bin dirs immediately after CYBER_CMD_BIN_DIR
+	// (so our shims stay #1, while Win32 bash/sh/find/sort/awk beat System32).
+	toolDirs := posixToolDirs(shell.Binary)
 	binDir := lookupEnvValue(env, bridgeBinDirEnv)
 	sep := string(os.PathListSeparator)
+	isToolDir := func(p string) bool {
+		cp := filepath.Clean(p)
+		for _, td := range toolDirs {
+			if strings.EqualFold(cp, filepath.Clean(td)) {
+				return true
+			}
+		}
+		return false
+	}
+	pathIdx := -1
+	pathKey := "PATH"
+	pathVal := ""
 	for i, kv := range env {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || !strings.EqualFold(k, "PATH") {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "PATH") {
+			pathIdx = i
+			pathKey = k
+			pathVal = v
+			break
+		}
+	}
+	if pathIdx < 0 {
+		// Preserve both existing system PATH entries and Windows' exact key casing
+		// (typically "Path") so EnvInherit merges never wipe System32 or emit
+		// duplicate Path/PATH entries.
+		for _, kv := range os.Environ() {
+			if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "PATH") {
+				pathKey = k
+				pathVal = v
+				break
+			}
+		}
+	}
+	parts := filepath.SplitList(pathVal)
+	filtered := make([]string, 0, len(parts)+len(toolDirs))
+	inserted := false
+	for _, p := range parts {
+		if p == "" || isToolDir(p) {
 			continue
 		}
-		parts := filepath.SplitList(v)
-		filtered := make([]string, 0, len(parts)+1)
-		inserted := false
-		for _, p := range parts {
-			if strings.EqualFold(filepath.Clean(p), filepath.Clean(dir)) {
-				continue
-			}
-			filtered = append(filtered, p)
-			if !inserted && binDir != "" && strings.EqualFold(filepath.Clean(p), filepath.Clean(binDir)) {
-				filtered = append(filtered, dir)
-				inserted = true
-			}
+		filtered = append(filtered, p)
+		if !inserted && binDir != "" && strings.EqualFold(filepath.Clean(p), filepath.Clean(binDir)) {
+			filtered = append(filtered, toolDirs...)
+			inserted = true
 		}
-		if !inserted {
-			filtered = append([]string{dir}, filtered...)
-		}
-		env[i] = k + "=" + strings.Join(filtered, sep)
+	}
+	if !inserted {
+		filtered = append(append([]string(nil), toolDirs...), filtered...)
+	}
+	entry := pathKey + "=" + strings.Join(filtered, sep)
+	if pathIdx >= 0 {
+		env[pathIdx] = entry
 		return env
 	}
-	return append(env, "PATH="+dir)
+	return append(env, entry)
 }
 
 type managedProcess struct {
-	pid         int
-	mu          sync.Mutex
-	job         windows.Handle
-	releaseOnce sync.Once
+	mu       sync.Mutex
+	pid      int
+	job      windows.Handle
+	exited   bool
+	released bool
+	hardStop func() bool
 }
 
-func startManagedProcess(cmd *exec.Cmd) (*managedProcess, error) {
+func startManagedProcess(cmd *exec.Cmd, hardStop func() bool) (*managedProcess, error) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
@@ -164,50 +214,81 @@ func startManagedProcess(cmd *exec.Cmd) (*managedProcess, error) {
 		_ = cmd.Wait()
 		return nil, err
 	}
-	return &managedProcess{pid: pid, job: job}, nil
+	return &managedProcess{pid: pid, job: job, hardStop: hardStop}, nil
 }
 
 func (p *managedProcess) PID() int { return p.pid }
 
 func (p *managedProcess) Signal(sig proc.Signal) error {
-	if p.pid <= 0 {
-		return nil
-	}
 	if sig == proc.SigInterrupt {
+		// On timeout, parent cancellation, or shutdown, terminate the entire Job
+		// Object immediately instead of sending CTRL_BREAK_EVENT (which Git Bash
+		// may deliver only to the foreground child and continue running subsequent
+		// commands in a script).
+		if p.hardStop != nil && p.hardStop() {
+			p.KillGroup()
+			return nil
+		}
+		p.mu.Lock()
+		pid := p.pid
+		skip := pid <= 0 || p.exited || p.released
+		p.mu.Unlock()
+		if skip {
+			return nil
+		}
 		kernel := windows.NewLazySystemDLL("kernel32.dll")
-		ok, _, _ := kernel.NewProc("GenerateConsoleCtrlEvent").Call(windows.CTRL_BREAK_EVENT, uintptr(p.pid))
+		ok, _, err := kernel.NewProc("GenerateConsoleCtrlEvent").Call(windows.CTRL_BREAK_EVENT, uintptr(pid))
 		if ok == 0 {
-			p.Terminate(nil)
+			if err != nil && err != windows.ERROR_SUCCESS {
+				return err
+			}
+			return proc.ErrUnsupported
 		}
 		return nil
 	}
-	p.Terminate(nil)
+	p.KillGroup()
 	return nil
 }
 
-func (p *managedProcess) Terminate(_ <-chan struct{}) {
+func (p *managedProcess) MarkExited() {
 	p.mu.Lock()
-	job := p.job
+	p.exited = true
 	p.mu.Unlock()
-	if job != 0 {
-		_ = windows.TerminateJobObject(job, 1)
+}
+
+func (p *managedProcess) KillGroup() {
+	p.mu.Lock()
+	if p.released {
+		p.mu.Unlock()
 		return
 	}
-	if p.pid > 0 {
-		_ = exec.Command("taskkill", "/PID", strconv.Itoa(p.pid), "/T", "/F").Run()
+	if p.job != 0 {
+		_ = windows.TerminateJobObject(p.job, 1)
+		p.mu.Unlock()
+		return
+	}
+	// Without a job object, only invoke taskkill while the leader PID is not yet reaped.
+	pid := 0
+	if !p.exited && p.pid > 0 {
+		pid = p.pid
+	}
+	p.mu.Unlock()
+	if pid > 0 {
+		_ = exec.Command("taskkill", "/PID", strconv.Itoa(pid), "/T", "/F").Run()
 	}
 }
 
 func (p *managedProcess) Release() {
-	p.releaseOnce.Do(func() {
-		p.mu.Lock()
-		job := p.job
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.released {
+		return
+	}
+	p.released = true
+	if p.job != 0 {
+		_ = windows.CloseHandle(p.job)
 		p.job = 0
-		p.mu.Unlock()
-		if job != 0 {
-			_ = windows.CloseHandle(job)
-		}
-	})
+	}
 }
 
 func exitErrSignal(*exec.ExitError) string { return "" }

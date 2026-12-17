@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/pkg/testutil/hosttest"
 	protoncmd "github.com/chainreactors/cyber/tools/proton"
 	"github.com/chainreactors/cyber/tools/proton/resources"
 	terminaltool "github.com/chainreactors/cyber/tools/terminal"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -458,6 +461,51 @@ func TestE2E_ProtonNoArgs_Error(t *testing.T) {
 	}
 }
 
+func TestE2E_ProtonExecutionDirAndStdinList(t *testing.T) {
+	requireUnix(t)
+	bash, dir := e2eBash(t)
+	sub := filepath.Join(dir, "nested")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, sub, "secret.txt", "token=AKIAIOSFODNN7EXAMPLE\n")
+
+	// 1. cd nested && proton -e ... scans execution.Dir (nested), not host CWD.
+	out := run(t, bash, "cd "+sub+" && proton -e 'AKIA[0-9A-Z]{16}'")
+	if !strings.Contains(out, "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("proton default target did not scan execution.Dir: %q", out)
+	}
+
+	// 2. cd nested && printf 'secret.txt\n' | proton -l - reads list from stdin and resolves relative to execution.Dir.
+	out = run(t, bash, "cd "+sub+" && printf 'secret.txt\\n' | proton -l -")
+	if !strings.Contains(out, "AKIA") {
+		t.Fatalf("proton -l - failed to scan stdin list in execution.Dir: %q", out)
+	}
+
+	// 3. Single-dash nuclei-style -list resolves relative to execution.Dir.
+	writeFile(t, sub, "paths.txt", "secret.txt\n")
+	out = run(t, bash, "cd "+sub+" && proton -list paths.txt")
+	if !strings.Contains(out, "AKIA") {
+		t.Fatalf("proton -list paths.txt failed in execution.Dir: %q", out)
+	}
+
+	// 4. Empty -l - with -e must NOT fall back to scanning execution.Dir.
+	out = run(t, bash, "cd "+sub+" && printf '' | proton -l - -e 'AKIA[0-9A-Z]{16}'")
+	if strings.Contains(out, "AKIA") {
+		t.Fatalf("empty proton -l - -e fell back to scanning workDir: %q", out)
+	}
+
+	// 5. proton --timeout 1 honors timeout while reading blocked stdin via CommandBridge.
+	started := time.Now()
+	_, err := bash.RunForeground(t.Context(), `mkfifo p && (sleep 10 > p) & spid=$!; proton --timeout 1 < p; rc=$?; kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null; exit "$rc"`, terminaltool.Options{WorkDir: sub, Timeout: 8 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > 4*time.Second {
+		t.Fatalf("proton --timeout 1 stalled on blocked stdin for %s", elapsed)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // E2E: proton --help
 // ---------------------------------------------------------------------------
@@ -648,5 +696,156 @@ func TestProtonMissingTemplatePathReportsPath(t *testing.T) {
 	want := filepath.Join(dir, "missing-rules.yaml") + " does not exist"
 	if !strings.Contains(err.Error(), want) {
 		t.Fatalf("error = %v, want it to contain %q", err, want)
+	}
+
+	if err := os.Mkdir(filepath.Join(dir, "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{Args: []string{"-i", sampleFile, "-c", "keys", "-t", "rules"}, Dir: dir, Stdout: io.Discard, Stderr: io.Discard}); err != nil {
+		t.Fatalf("relative -t under the execution directory error = %v", err)
+	}
+}
+
+func TestProtonExplicitStreamInputsMultiGroupAndFDGuard(t *testing.T) {
+	dir := t.TempDir()
+	command := protoncmd.NewCommand(dir, resources.Config, nil, "", nil)
+
+	// 1. Explicit -i - reads from execution.Stdin instead of failing os.Stat("-").
+	var out bytes.Buffer
+	if _, err := command.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-i", "-", "-j"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"),
+		Stdout: &out,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("proton -i - failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("proton -i - missed finding: %s", out.String())
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// 2. Forwarded pipe via -i /dev/fd/N is materialized once so multiple scanner
+	// groups all scan the full payload instead of draining the pipe on group 1.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	go func() {
+		_, _ = io.WriteString(pw, "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\nGITHUB_TOKEN=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA...\n-----END RSA PRIVATE KEY-----\n")
+		_ = pw.Close()
+	}()
+	out.Reset()
+	allowedCtx := toolargs.WithAllowedFDs(t.Context(), []int{int(pr.Fd())})
+	if _, err := command.Run(allowedCtx, &coretool.Execution{
+		Args:   []string{"-i", fmt.Sprintf("/dev/fd/%d", pr.Fd()), "-j"},
+		Dir:    dir,
+		Stdout: &out,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("proton -i /dev/fd/<pipe> failed: %v", err)
+	}
+	for _, want := range []string{"AKIAIOSFODNN7EXAMPLE", "ghp_", "private-key"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("proton -i /dev/fd/<pipe> missed %q across groups: %s", want, out.String())
+		}
+	}
+
+	// 3. Stalled -i /dev/fd/<pipe> honors --timeout instead of blocking forever.
+	stallR, stallW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stallR.Close()
+	defer stallW.Close()
+	started := time.Now()
+	stallCtx := toolargs.WithAllowedFDs(t.Context(), []int{int(stallR.Fd())})
+	_, err = command.Run(stallCtx, &coretool.Execution{
+		Args:   []string{"-i", fmt.Sprintf("/dev/fd/%d", stallR.Fd()), "--timeout", "1"},
+		Dir:    dir,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+	if err == nil {
+		t.Fatal("proton -i /dev/fd/<stalled> --timeout 1 succeeded unexpectedly")
+	}
+	if elapsed := time.Since(started); elapsed > 4*time.Second {
+		t.Fatalf("proton -i /dev/fd/<stalled> --timeout 1 stalled for %s", elapsed)
+	}
+
+	// 4. Unforwarded /dev/fd/N is rejected on -i, -t, and -o under restricted allowlist.
+	restrictedCtx := toolargs.WithAllowedFDs(t.Context(), nil)
+	fdPath := fmt.Sprintf("/dev/fd/%d", stallR.Fd())
+	for _, args := range [][]string{
+		{"-i", fdPath},
+		{"-t", fdPath, "-i", dir},
+		{"-i", "-", "-o", fdPath},
+	} {
+		_, runErr := command.Run(restrictedCtx, &coretool.Execution{
+			Args:   args,
+			Dir:    dir,
+			Stdin:  strings.NewReader("AKIAIOSFODNN7EXAMPLE\n"),
+			Stdout: io.Discard,
+			Stderr: io.Discard,
+		})
+		if runErr == nil || !strings.Contains(runErr.Error(), "not forwarded") {
+			t.Fatalf("proton %v err = %v, want unforwarded FD error", args, runErr)
+		}
+	}
+
+	// 5. Empty `-l -` still validates `-o` against unforwarded FD / symlink before early return.
+	fdLink := filepath.Join(dir, "fd-out-link")
+	if err := os.Symlink(fdPath, fdLink); err != nil {
+		t.Fatal(err)
+	}
+	for _, outTarget := range []string{fdPath, "fd-out-link"} {
+		_, runErr := command.Run(restrictedCtx, &coretool.Execution{
+			Args:   []string{"-l", "-", "-o", outTarget},
+			Dir:    dir,
+			Stdin:  strings.NewReader("# only comment\n"),
+			Stdout: io.Discard,
+			Stderr: io.Discard,
+		})
+		if runErr == nil || !strings.Contains(runErr.Error(), "not forwarded") {
+			t.Fatalf("proton -l - (empty) -o %s err = %v, want unforwarded FD error", outTarget, runErr)
+		}
+	}
+
+	// 6. Repeated stdin consumers (`-i - -i -`) share cached stdin instead of draining the second read.
+	out.Reset()
+	if _, err := command.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-i", "-", "-i", "-", "-j"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"),
+		Stdout: &out,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("proton -i - -i - failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("proton -i - -i - missed finding: %s", out.String())
+	}
+
+	// 7. Output write errors on `-o` (broken forwarded pipe) are propagated instead of ignored.
+	epR, epW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = epR.Close() // close read end so writing returns EPIPE
+	defer epW.Close()
+	epCtx := toolargs.WithAllowedFDs(t.Context(), []int{int(epW.Fd())})
+	if _, err := command.Run(epCtx, &coretool.Execution{
+		Args:   []string{"-i", "-", "-j", "-o", fmt.Sprintf("/dev/fd/%d", epW.Fd())},
+		Dir:    dir,
+		Stdin:  strings.NewReader("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"),
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err == nil {
+		t.Fatal("proton -o <broken pipe> succeeded unexpectedly; write error was dropped")
 	}
 }

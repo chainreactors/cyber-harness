@@ -8,14 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 // operation is one data-plane call; the table is generated from the spec.
@@ -45,7 +44,8 @@ func NewCommand(client *Client) coretool.Command {
 		Usage:           overview(),
 		DescriptionPath: DescriptionPath,
 		Run: func(ctx context.Context, execution *coretool.Execution) (any, error) {
-			return nil, run(ctx, client, execution.Dir, execution.Args, execution.Stdout)
+			dir := toolargs.ExecutionDir(ctx, execution.Dir, "")
+			return nil, run(ctx, client, dir, execution.Args, execution.Stdin, execution.Stdout)
 		},
 	}
 }
@@ -181,7 +181,7 @@ func label(f field) string {
 	return "string"
 }
 
-func run(ctx context.Context, client *Client, dir string, args []string, stdout io.Writer) error {
+func run(ctx context.Context, client *Client, dir string, args []string, stdin io.Reader, stdout io.Writer) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		_, err := io.WriteString(stdout, overview())
 		return err
@@ -190,7 +190,7 @@ func run(ctx context.Context, client *Client, dir string, args []string, stdout 
 	if !ok {
 		return fmt.Errorf("relay: unknown operation %q; run `relay -h`", args[0])
 	}
-	path, body, params, err := parse(op, dir, args[1:])
+	path, body, params, err := parse(ctx, op, dir, args[1:], stdin)
 	if errors.Is(err, errHelp) {
 		_, err := io.WriteString(stdout, help(op))
 		return err
@@ -211,7 +211,7 @@ func run(ctx context.Context, client *Client, dir string, args []string, stdout 
 
 var errHelp = errors.New("help")
 
-func parse(op *operation, dir string, args []string) (path []string, body, params any, err error) {
+func parse(ctx context.Context, op *operation, dir string, args []string, stdin io.Reader) (path []string, body, params any, err error) {
 	if op.Body != nil {
 		body = op.Body()
 	}
@@ -270,7 +270,7 @@ func parse(op *operation, dir string, args []string) (path []string, body, param
 	if hasBody {
 		data := []byte(rawBody)
 		if file, ok := strings.CutPrefix(rawBody, "@"); ok {
-			if data, err = readFileBounded(resolve(dir, file), maxRequest); err != nil {
+			if data, err = readFileBounded(ctx, toolargs.ResolvePath(file, dir), maxRequest, stdin); err != nil {
 				return nil, nil, nil, fmt.Errorf("--body: %w", err)
 			}
 		}
@@ -318,7 +318,7 @@ func parse(op *operation, dir string, args []string) (path []string, body, param
 			}
 			cleared[key] = true
 		}
-		if err := set(target, *f, a.value, dir); err != nil {
+		if err := set(ctx, target, *f, a.value, dir, stdin); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -339,21 +339,17 @@ func fieldNamed(op *operation, name string) (*field, bool) {
 	return nil, false
 }
 
-func resolve(dir, file string) string {
-	if filepath.IsAbs(file) || dir == "" {
-		return file
-	}
-	return filepath.Join(dir, file)
-}
-
-func readFileBounded(path string, max int64) ([]byte, error) {
-	f, err := os.Open(path)
+func readFileBounded(ctx context.Context, path string, max int64, stdin io.Reader) ([]byte, error) {
+	f, err := toolargs.OpenInput(ctx, path, stdin)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, max+1))
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	if int64(len(data)) > max {
@@ -374,12 +370,12 @@ func structField(target any, name string) reflect.Value {
 	panic("relay: generated field " + name + " is missing")
 }
 
-func set(target any, f field, raw, dir string) error {
+func set(ctx context.Context, target any, f field, raw, dir string, stdin io.Reader) error {
 	v := structField(target, f.Name)
 	invalid := func(err error) error { return fmt.Errorf("--%s: %w", flagName(f.Name), err) }
 	if file, ok := strings.CutPrefix(raw, "@"); ok && isImage(f) {
 		// Base64 expands 3 bytes into 4; bound the raw file to fit maxRequest.
-		data, err := readFileBounded(resolve(dir, file), (maxRequest*3)/4)
+		data, err := readFileBounded(ctx, toolargs.ResolvePath(file, dir), (maxRequest*3)/4, stdin)
 		if err != nil {
 			return invalid(err)
 		}

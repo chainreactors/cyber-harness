@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	coretool "github.com/chainreactors/cyber/core/tool"
-	"path/filepath"
 	"strings"
+
+	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 // ReferenceURI is the command's virtual usage document.
@@ -44,9 +45,10 @@ func runCommand(ctx context.Context, execution *coretool.Execution) (any, error)
 			return nil, fmt.Errorf("unknown okf option %q", execution.Args[i])
 		}
 	}
-	target := execution.Args[1]
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(execution.Dir, target)
+	dir := toolargs.ExecutionDir(ctx, execution.Dir, "")
+	target := toolargs.ResolvePath(execution.Args[1], dir)
+	if err := toolargs.ValidateNonStreamPath(ctx, target); err != nil {
+		return nil, err
 	}
 	report, err := Validate(ctx, target, strict)
 	if err != nil {

@@ -3,13 +3,19 @@ package search
 import (
 	"bytes"
 	"context"
-	coretool "github.com/chainreactors/cyber/core/tool"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 func execFetch(t *testing.T, cmd *FetchCommand, args []string) string {
@@ -356,6 +362,47 @@ func TestFetchNonSuccessStatusReportsBodyPreview(t *testing.T) {
 	}
 }
 
+func TestErrorBodyPreviewReadsBoundedTextOnly(t *testing.T) {
+	text := &countingReader{r: strings.NewReader("denied " + strings.Repeat("x", 1<<20))}
+	preview := errorBodyPreview(&http.Response{Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(text)})
+	if !strings.HasPrefix(preview, "\nBody preview: denied ") {
+		t.Fatalf("preview = %q, want text preview", preview)
+	}
+	if text.n > errPreviewRead {
+		t.Fatalf("read %d bytes for the preview, want at most %d", text.n, errPreviewRead)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{"declared binary", "application/octet-stream", "denied"},
+		{"undeclared binary", "", "\x00\x01\x02denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}
+			if tc.contentType != "" {
+				resp.Header.Set("Content-Type", tc.contentType)
+			}
+			if preview := errorBodyPreview(resp); preview != "" {
+				t.Fatalf("preview = %q, want none for binary body", preview)
+			}
+		})
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
 func TestFetchClosesIdleConnectionsAfterRun(t *testing.T) {
 	closed := make(chan struct{}, 1)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -377,5 +424,36 @@ func TestFetchClosesIdleConnectionsAfterRun(t *testing.T) {
 	case <-closed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("fetch left its keep-alive connection open after Run returned")
+	}
+}
+
+func TestFetchCommandRejectsUnforwardedFDCABundle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("/dev/fd allowlist is Unix-only")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+
+	cmd := NewFetchCommand()
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	var out bytes.Buffer
+	_, err = cmd.Run(guarded, &coretool.Execution{
+		Args:   []string{srv.URL},
+		Dir:    t.TempDir(),
+		Env:    []string{fmt.Sprintf("SSL_CERT_FILE=/dev/fd/%d", pr.Fd())},
+		Stdout: &out,
+		Stderr: &out,
+	})
+	if err == nil || !strings.Contains(err.Error(), "not forwarded") {
+		t.Fatalf("fetch SSL_CERT_FILE unforwarded FD err = %v, want not forwarded", err)
 	}
 }

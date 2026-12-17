@@ -1,28 +1,22 @@
 package spray
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"strings"
-	"sync"
+	"sync/atomic"
 
 	aop "github.com/chainreactors/cyber/aop"
 	toolpb "github.com/chainreactors/cyber/aop/tool"
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
-	"github.com/chainreactors/cyber/core/truncate"
 	scanengine "github.com/chainreactors/cyber/tools/scan/engine"
 	"github.com/chainreactors/cyber/tools/toolargs"
-	"github.com/chainreactors/logs"
 	"github.com/chainreactors/sdk/spray"
 	spraycore "github.com/chainreactors/spray/core"
-	sprayhttp "github.com/chainreactors/spray/core/ihttp"
 	"github.com/chainreactors/utils/parsers"
-	goflags "github.com/jessevdk/go-flags"
 )
 
 type Command struct {
@@ -74,60 +68,67 @@ func (c *Command) QuickReference() string {
 
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("spray", &err)
-	args := execution.Args
-	debug := toolargs.BoolFlagEnabled(args, "--debug")
+	args := toolargs.ExpandGoFlagsShortArgs(execution.Args, sprayBoolShortFlags, sprayValueFlags, nil)
+	debug := toolargs.BoolFlagEnabledWith(args, map[string]bool{"--debug": true}, sprayValueFlags)
 	if debug {
 		restoreDebug := telemetry.ActivateDebug(c.Logger)
 		defer restoreDebug()
 		c.Logger.Debugf("spray debug enabled")
 	}
-	for _, arg := range execution.Args {
-		if arg == "-h" || arg == "--help" {
-			fmt.Fprint(execution.Stdout, c.Usage())
-			return nil, nil
-		}
+	if toolargs.HasHelpFlag(args, sprayValueFlags) {
+		fmt.Fprint(execution.Stdout, c.Usage())
+		return nil, nil
+	}
+	args = toolargs.RewriteFlagValue(args, sprayFormatFlags, sprayValueFlags, "stdin", "-")
+	workDir := c.ExecutionDir(ctx, execution.Dir)
+	args = toolargs.ResolveRelativePaths(args, sprayFileFlags, sprayValueFlags, workDir)
+	args = toolargs.ResolveRelativeExistingPaths(args, sprayExistingFileFlags, sprayValueFlags, workDir)
+	mat, matErr := toolargs.MaterializeStreamFlags(ctx, args, sprayStreamFlags, sprayValueFlags, execution.Stdin)
+	if matErr != nil {
+		return nil, fmt.Errorf("spray: %w", matErr)
+	}
+	defer mat.Cleanup()
+	args = mat.Args
+	if err := toolargs.ValidateFileFlags(ctx, args, sprayNonStreamFileFlags, sprayValueFlags); err != nil {
+		return nil, fmt.Errorf("spray: %w", err)
+	}
+	if mat.AllTargetsEmpty() && !hasExplicitSprayInput(args) {
+		return nil, nil
 	}
 	release, err := scanengine.AcquireSpray(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	args = toolargs.ResolveRelativePaths(args, sprayFileFlags, c.ExecutionDir(execution.Dir))
-	args, stdinURLs, err := consumeStdinListFlag(args, execution.Stdin)
-	if err != nil {
-		return nil, fmt.Errorf("spray: %w", err)
-	}
-	jsonOut := toolargs.BoolFlagEnabled(args, "-j") || toolargs.BoolFlagEnabled(args, "--json")
+	var buf bytes.Buffer
+	var hits atomic.Int64
+	var scanned bool
+	var stats spraycore.RunnerStats
+	jsonOut := toolargs.BoolFlagEnabledWith(args, map[string]bool{"-j": true, "--json": true}, sprayValueFlags)
 	if c.engine != nil {
 		c.engine.InstallResourceProvider()
 	}
 	egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
 	args = c.injectProxyURL(args, egress.ProxyURL)
-	scanArgs := withDefaultScannerFlags(args)
-	if debug {
-		return nil, c.runWithArgs(ctx, execution, scanArgs, stdinURLs, true, jsonOut)
-	}
-	return nil, c.runQuietScan(ctx, execution, scanArgs, stdinURLs, jsonOut)
-}
-
-func (c *Command) runWithArgs(ctx context.Context, execution *coretool.Execution, scanArgs, stdinURLs []string, debug, jsonOut bool) error {
-	var buf syncBuffer
 	runOpts := spraycore.RunOptions{
 		Output:        &buf,
-		DefaultConfig: ".spray.yaml",
+		DefaultConfig: toolargs.ResolvePath(".spray.yaml", workDir),
 		BeforePrepare: func(option *spraycore.Option) error {
 			if c.engine != nil {
 				c.engine.InstallResourceProvider()
 			}
 			if option != nil {
 				option.Quiet = !debug
-				if len(stdinURLs) > 0 {
-					option.URL = append(option.URL, stdinURLs...)
+				// Prevent upstream spray BuildTasks from falling back to host
+				// os.Stdin via files.HasStdin() when no input target was supplied.
+				if len(option.URL) == 0 && option.URLFile == "" && option.RawFile == "" && len(option.CIDRs) == 0 && option.ResumeFrom == "" {
+					return fmt.Errorf("no input targets specified (use -u, -l, -i, --raw, or --resume)")
 				}
 			}
 			return nil
 		},
 		AfterPrepare: func(option *spraycore.Option) error {
+			scanned = true
 			if c.engine == nil {
 				return nil
 			}
@@ -144,9 +145,7 @@ func (c *Command) runWithArgs(ctx context.Context, execution *coretool.Execution
 			return nil
 		},
 		OnResult: func(r *parsers.SprayResult) {
-			if r == nil {
-				return
-			}
+			hits.Add(1)
 			c.EmitArtifactCtx(ctx, "spray", toolpb.ArtifactKindWeb, r.UrlString, r)
 			if debug {
 				// spray core prints results itself when not quiet
@@ -154,173 +153,41 @@ func (c *Command) runWithArgs(ctx context.Context, execution *coretool.Execution
 			}
 			writeResult(execution.Stdout, r, jsonOut)
 		},
+		OnFinish: func(s spraycore.RunnerStats, _ error) {
+			stats = s
+		},
 	}
-	if err := spraycore.RunWithArgs(ctx, scanArgs, runOpts); err != nil {
-		if execution.Stdout != nil {
-			fmt.Fprint(execution.Stdout, buf.String())
-		}
-		return fmt.Errorf("spray: %w", err)
-	}
-	if execution.Stdout != nil {
+	if err := spraycore.RunWithArgs(ctx, withDefaultScannerFlags(args), runOpts); err != nil {
 		fmt.Fprint(execution.Stdout, buf.String())
+		return nil, fmt.Errorf("spray: %w", err)
 	}
-	return nil
-}
-
-func (c *Command) runQuietScan(ctx context.Context, execution *coretool.Execution, scanArgs, stdinURLs []string, jsonOut bool) error {
-	const defaultConfig = ".spray.yaml"
-	var option spraycore.Option
-	if _, statErr := os.Stat(defaultConfig); statErr == nil {
-		if err := spraycore.LoadConfig(defaultConfig, &option); err != nil {
-			return fmt.Errorf("spray: %w", err)
-		}
-	}
-	parser := goflags.NewParser(&option, goflags.Default&^goflags.PrintErrors)
-	parser.Usage = spraycore.Usage()
-	if _, err := parser.ParseArgs(scanArgs); err != nil {
-		if flagsErr, ok := err.(*goflags.Error); ok && flagsErr.Type == goflags.ErrHelp {
-			if execution.Stdout != nil {
-				fmt.Fprint(execution.Stdout, c.Usage())
-			}
-			return nil
-		}
-		return fmt.Errorf("spray: %w", err)
-	}
-	if option.InitConfig || option.Version || option.PrintPreset || option.Format != "" {
-		return c.runWithArgs(ctx, execution, scanArgs, stdinURLs, false, jsonOut)
-	}
-	if option.Config != "" {
-		if err := spraycore.LoadConfig(option.Config, &option); err != nil {
-			return fmt.Errorf("spray: %w", err)
-		}
-	}
-	if option.Debug {
-		return c.runWithArgs(ctx, execution, scanArgs, stdinURLs, true, jsonOut)
-	}
-	if option.Json {
-		jsonOut = true
-	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("spray: %w", err)
-	}
-
-	errSamples := truncate.NewSamples(sprayMaxErrorSamples, sprayMaxSampleLen)
-	errWriter := &sprayErrorLogWriter{samples: errSamples}
-	emitted := 0
-	captureLog := logs.NewLogger(logs.ErrorLevel)
-	captureLog.SetColor(false)
-	captureLog.SetQuiet(true)
-	captureLog.SetOutput(errWriter)
-	captureLog.SuffixFunc = func() string { return "" }
-	captureLog.SetFormatter(map[logs.Level]string{
-		logs.ErrorLevel:     "ERR:%s\n",
-		logs.ImportantLevel: "IMP:%s\n",
-	})
-
-	oldLog := logs.Log
-	logs.Log = captureLog
-	defer func() {
-		logs.Log = oldLog
-	}()
-
-	if c.engine != nil {
-		c.engine.InstallResourceProvider()
-	}
-	option.Quiet = true
-	if len(stdinURLs) > 0 {
-		option.URL = append(option.URL, stdinURLs...)
-	}
-	if err := option.Prepare(); err != nil {
-		return fmt.Errorf("spray: %w", err)
-	}
-	if c.engine != nil {
-		if err := c.engine.Init(); err != nil {
-			return fmt.Errorf("spray: %w", err)
-		}
-	}
-
-	runner, err := option.NewRunner()
-	if err != nil {
-		return fmt.Errorf("spray: %w", err)
-	}
-	defer runner.CloseFiles()
-
-	if option.ReadAll || runner.CrawlPlugin {
-		sprayhttp.DefaultMaxBodySize = -1
-	}
-	if option.BakPlugin || option.CommonPlugin || option.ActivePlugin || option.CrawlPlugin || option.Advance {
-		runner.IsCheck = false
-	}
-
-	captureLog.SetLevel(logs.ErrorLevel)
-	captureLog.SetQuiet(false)
-
-	var handlerWg sync.WaitGroup
-	handlerWg.Add(2)
-	go func() {
-		defer handlerWg.Done()
-		for bl := range runner.OutputCh {
-			if runner.DumpFile != nil {
-				runner.DumpFile.SafeWrite(bl.ToJson() + "\n")
-				runner.DumpFile.SafeSync()
-			}
-			if bl.IsValid {
-				if r := bl.SprayResult; r != nil {
-					c.EmitArtifactCtx(ctx, "spray", toolpb.ArtifactKindWeb, r.UrlString, r)
-					if writeResult(execution.Stdout, r, jsonOut) {
-						emitted++
-					}
-				}
-				runner.Output(bl)
-				if bl.Recu {
-					runner.AddRecursive(bl)
-				}
-			} else if r := bl.SprayResult; r != nil && r.ErrString != "" {
-				errSamples.Add(sprayErrorSample(r.UrlString, r.ErrString))
-			}
-			runner.OutWg.Done()
-		}
-	}()
-	go func() {
-		defer handlerWg.Done()
-		for bl := range runner.FuzzyCh {
-			if runner.Fuzzy {
-				runner.Output(bl)
-			}
-			runner.OutWg.Done()
-		}
-	}()
-
-	if runner.IsCheck {
-		runner.RunWithCheck(ctx)
-	} else {
-		runner.RunWithBrute(ctx)
-	}
-	handlerWg.Wait()
-	errWriter.Flush()
-
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("spray: %w", err)
-	}
-
-	stats := runner.Stats()
-	if emitted == 0 {
-		errCount := max(int(stats.Errors), errSamples.Total())
-		summary := formatSprayZeroHitSummary(stats.Requests, errCount, errSamples.Items())
-		target := execution.Stdout
+	fmt.Fprint(execution.Stdout, buf.String())
+	if scanned && hits.Load() == 0 {
+		summary := execution.Stdout
 		if jsonOut {
-			target = execution.Stderr
+			summary = execution.Stderr
 		}
-		if target != nil {
-			fmt.Fprint(target, summary)
+		if summary != nil {
+			fmt.Fprint(summary, formatZeroHitSummary(stats))
 		}
 	}
-	return nil
+	return nil, nil
 }
 
-func writeResult(w io.Writer, result *parsers.SprayResult, jsonOutput bool) bool {
-	if w == nil || result == nil {
-		return false
+func formatZeroHitSummary(stats spraycore.RunnerStats) string {
+	line := fmt.Sprintf("[spray] completed: 0 hits, requests=%d, errors=%d", stats.Requests, stats.Errors)
+	if stats.InitFailures > 0 {
+		line += fmt.Sprintf(", init_failures=%d", stats.InitFailures)
+	}
+	if len(stats.ErrorSamples) > 0 {
+		line += " (samples: " + strings.Join(stats.ErrorSamples, "; ") + ")"
+	}
+	return line + "\n"
+}
+
+func writeResult(w io.Writer, result *parsers.SprayResult, jsonOutput bool) {
+	if result == nil {
+		return
 	}
 	line := result.String()
 	if jsonOutput {
@@ -328,107 +195,17 @@ func writeResult(w io.Writer, result *parsers.SprayResult, jsonOutput bool) bool
 	}
 	if line != "" {
 		fmt.Fprintln(w, line)
-		return true
 	}
-	return false
-}
-
-const (
-	sprayMaxErrorSamples = 3
-	sprayMaxSampleLen    = 160
-)
-
-type sprayErrorLogWriter struct {
-	mu      sync.Mutex
-	pending string
-	samples *truncate.Samples
-}
-
-func (w *sprayErrorLogWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.pending += string(p)
-	for {
-		idx := strings.IndexByte(w.pending, '\n')
-		if idx < 0 {
-			break
-		}
-		line := w.pending[:idx]
-		w.pending = w.pending[idx+1:]
-		w.consumeLineLocked(line)
-	}
-	return len(p), nil
-}
-
-func (w *sprayErrorLogWriter) Flush() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if strings.TrimSpace(w.pending) != "" {
-		w.consumeLineLocked(w.pending)
-		w.pending = ""
-	}
-}
-
-func (w *sprayErrorLogWriter) consumeLineLocked(line string) {
-	if msg, ok := strings.CutPrefix(line, "ERR:"); ok {
-		w.samples.Add(extractSprayLogError(msg))
-	}
-}
-
-func extractSprayLogError(raw string) string {
-	if idx := strings.Index(raw, "[err: "); idx >= 0 {
-		rest := raw[idx+len("[err: "):]
-		if end := strings.LastIndexByte(rest, ']'); end >= 0 {
-			rest = rest[:end]
-		}
-		return rest
-	}
-	return raw
-}
-
-func sprayErrorSample(endpoint, errString string) string {
-	endpoint = strings.TrimSpace(endpoint)
-	if endpoint == "" || strings.Contains(errString, endpoint) {
-		return errString
-	}
-	return endpoint + ": " + errString
-}
-
-func formatSprayZeroHitSummary(requests int64, errorCount int, samples []string) string {
-	if errorCount == 0 {
-		return fmt.Sprintf("[spray] completed: 0 hits, requests=%d (no matching endpoints)\n", requests)
-	}
-	if len(samples) == 0 {
-		return fmt.Sprintf("[spray] completed: 0 hits, requests=%d, errors=%d\n", requests, errorCount)
-	}
-	return fmt.Sprintf("[spray] completed: 0 hits, requests=%d, errors=%d (samples: %s)\n", requests, errorCount, strings.Join(samples, "; "))
-}
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
 
 func (c *Command) injectProxyURL(args []string, proxy string) []string {
 	if proxy == "" {
 		return args
 	}
-	if toolargs.HasFlag(args, "--proxy") {
+	if toolargs.HasAnyFlag(args, map[string]bool{"--proxy": true}, sprayValueFlags) {
 		return args
 	}
-	return append(args, "--proxy", proxy)
+	return toolargs.InsertBeforeDoubleDash(args, "--proxy", proxy)
 }
 
 func withDefaultScannerFlags(args []string) []string {
@@ -438,75 +215,81 @@ func withDefaultScannerFlags(args []string) []string {
 }
 
 func withDefaultClient(args []string) []string {
-	for _, arg := range args {
-		if arg == "-C" || strings.HasPrefix(arg, "-C=") || arg == "--client" || strings.HasPrefix(arg, "--client=") {
-			return args
-		}
+	if toolargs.HasAnyFlag(args, map[string]bool{"-C": true, "--client": true}, sprayValueFlags) {
+		return args
 	}
-	return append(args, "--client", "req")
+	return toolargs.InsertBeforeDoubleDash(args, "--client", "req")
 }
 
 func withDefaultBoolFlag(args []string, flag string) []string {
-	for _, arg := range args {
-		if arg == flag || strings.HasPrefix(arg, flag+"=") {
-			return args
-		}
+	if toolargs.HasAnyFlag(args, map[string]bool{flag: true}, sprayValueFlags) {
+		return args
 	}
-	out := make([]string, 0, len(args)+1)
-	out = append(out, args...)
-	out = append(out, flag)
-	return out
+	return toolargs.InsertBeforeDoubleDash(args, flag)
 }
 
-func consumeStdinListFlag(args []string, stdin io.Reader) ([]string, []string, error) {
-	var urls []string
-	var readOnce bool
-	out := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		isStdin := false
-		if key, val, ok := strings.Cut(arg, "="); ok && (key == "-l" || key == "--list") && (val == "-" || val == "/dev/stdin") {
-			isStdin = true
-		} else if (arg == "-l" || arg == "--list") && i+1 < len(args) && (args[i+1] == "-" || args[i+1] == "/dev/stdin") {
-			isStdin = true
-			i++
-		}
-		if isStdin {
-			if !readOnce {
-				lines, err := readLines(stdin)
-				if err != nil {
-					return nil, nil, err
-				}
-				urls = lines
-				readOnce = true
-			}
-			continue
-		}
-		out = append(out, arg)
-	}
-	return out, urls, nil
+func hasExplicitSprayInput(args []string) bool {
+	return toolargs.HasAnyFlag(args, sprayExplicitInputFlags, sprayValueFlags)
 }
 
-func readLines(r io.Reader) ([]string, error) {
-	if r == nil {
-		return nil, fmt.Errorf("stdin is unavailable for '-' input")
-	}
-	var lines []string
-	scanner := bufio.NewScanner(r)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		lines = append(lines, line)
-	}
-	return lines, scanner.Err()
+var (
+	sprayBoolShortFlags = toolargs.GoFlagsBoolShortFlags(&spraycore.Option{})
+	sprayValueFlags     = toolargs.GoFlagsValueFlags(&spraycore.Option{})
+)
+
+var sprayFormatFlags = map[string]bool{
+	"-F": true, "--format": true,
+}
+
+var sprayExplicitInputFlags = map[string]bool{
+	"-u": true, "--url": true,
+	"-l": true, "--list": true,
+	"-i": true, "--cidr": true,
+	"--raw": true, "--resume": true,
+	"-c": true, "--config": true,
+	"-F": true, "--format": true,
+	"--print": true, "--init": true, "--version": true,
+}
+
+var sprayStreamFlags = map[string]toolargs.StreamFlagSpec{
+	"-l":            {Mode: toolargs.StreamFlagLines, Target: true},
+	"--list":        {Mode: toolargs.StreamFlagLines, Target: true},
+	"--raw":         {Mode: toolargs.StreamFlagBytes, Target: true},
+	"--resume":      {Mode: toolargs.StreamFlagBytes, Target: true},
+	"-F":            {Mode: toolargs.StreamFlagBytes, Target: true},
+	"--format":      {Mode: toolargs.StreamFlagBytes, Target: true},
+	"-c":            {Mode: toolargs.StreamFlagBytes, Suffix: ".yaml"},
+	"--config":      {Mode: toolargs.StreamFlagBytes, Suffix: ".yaml"},
+	"--baseline":    {Mode: toolargs.StreamFlagLines},
+	"-d":            {Mode: toolargs.StreamFlagLines},
+	"--dict":        {Mode: toolargs.StreamFlagLines},
+	"-r":            {Mode: toolargs.StreamFlagBytes},
+	"--rules":       {Mode: toolargs.StreamFlagBytes},
+	"-R":            {Mode: toolargs.StreamFlagBytes},
+	"--append-rule": {Mode: toolargs.StreamFlagBytes},
+	"--append":      {Mode: toolargs.StreamFlagLines},
+	"--finger-file": {Mode: toolargs.StreamFlagBytes, Suffix: ".yaml"},
+}
+
+var sprayNonStreamFileFlags = map[string]bool{
+	"-f": true, "--file": true,
+	"--dump-file":      true,
+	"--extract-config": true,
+	"--poc-config":     true,
 }
 
 var sprayFileFlags = map[string]bool{
 	"--resume": true, "-c": true, "--config": true,
-	"-l": true, "--list": true, "--raw": true,
-	"-d": true, "--dict": true, "-r": true, "--rules": true,
-	"-R": true, "--append-rule": true, "--append": true,
-	"-f": true, "--file": true, "--dump-file": true, "--extract-config": true,
+	"-l": true, "--list": true, "--baseline": true, "--raw": true,
+	"-f": true, "--file": true, "--dump-file": true,
+	"-F": true, "--format": true,
+	"--extract-config": true, "--poc-config": true,
+}
+
+var sprayExistingFileFlags = map[string]bool{
+	"-d": true, "--dict": true,
+	"-r": true, "--rules": true,
+	"-R": true, "--append-rule": true,
+	"--append":      true,
+	"--finger-file": true,
 }

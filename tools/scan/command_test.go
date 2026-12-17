@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"github.com/chainreactors/cyber/pkg/output"
 	"github.com/chainreactors/cyber/tools/scan/engine"
 	"github.com/chainreactors/cyber/tools/scan/pipeline"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/chainreactors/fingers/common"
 	"github.com/chainreactors/logs"
 	"github.com/chainreactors/neutron/operators"
@@ -395,7 +397,7 @@ https://example.com
 		t.Fatal(err)
 	}
 
-	got, err := readInputs([]string{"  http://localhost:18080  ", ""}, listFile)
+	got, err := readInputs(t.Context(), []string{"  http://localhost:18080  ", ""}, listFile, nil)
 	if err != nil {
 		t.Fatalf("readInputs() error = %v", err)
 	}
@@ -408,6 +410,17 @@ https://example.com
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("inputs = %#v, want %#v", got, want)
+	}
+
+	// Verify stdin stream list ("-" and "/dev/stdin") works via toolargs.ReadTargetLines.
+	for _, streamPath := range []string{"-", "/dev/stdin"} {
+		gotStdin, err := readInputs(t.Context(), nil, streamPath, strings.NewReader("# comment\nhttps://stdin.example\n"))
+		if err != nil {
+			t.Fatalf("readInputs(%q): %v", streamPath, err)
+		}
+		if !reflect.DeepEqual(gotStdin, []string{"https://stdin.example"}) {
+			t.Fatalf("readInputs(%q) = %#v", streamPath, gotStdin)
+		}
 	}
 }
 
@@ -1698,5 +1711,56 @@ func TestWebProbeUsesConfiguredDictionaryAndCrawl(t *testing.T) {
 				t.Fatalf("configured discovery or host was lost: %v", requests)
 			}
 		})
+	}
+}
+
+func TestScanRejectsUnforwardedFDDictAndRuleFlags(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	cmd := New(&engine.Set{})
+	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
+	restrictedCtx := toolargs.WithAllowedFDs(t.Context(), nil)
+	for _, flag := range []string{"--dict", "--rule"} {
+		var out bytes.Buffer
+		_, runErr := cmd.Run(restrictedCtx, &coretool.Execution{
+			Args:   []string{"-i", "http://127.0.0.1:1", flag, fdPath},
+			Dir:    t.TempDir(),
+			Stdout: &out,
+			Stderr: &out,
+		})
+		if runErr == nil || !strings.Contains(runErr.Error(), "not forwarded") {
+			t.Fatalf("scan %s %s err = %v, want unforwarded FD error", flag, fdPath, runErr)
+		}
+	}
+
+	// Built-in presets (`--dict default`, `--rule default`) stay intact under workDir,
+	// while existing relative files resolve to full paths.
+	dir := t.TempDir()
+	dictFile := filepath.Join(dir, "custom.txt")
+	if err := os.WriteFile(dictFile, []byte("admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-i", "http://127.0.0.1", "--dict", "default", "--rule", "default", "--dict", "custom.txt"}
+	resolved := toolargs.ResolveRelativePaths(args, scanFileFlags, scanValueFlags, dir)
+	resolved = toolargs.ResolveRelativeExistingPaths(resolved, scanExistingFileFlags, scanValueFlags, dir)
+	want := []string{"-i", "http://127.0.0.1", "--dict", "default", "--rule", "default", "--dict", dictFile}
+	if !reflect.DeepEqual(resolved, want) {
+		t.Fatalf("scan preset/existing resolution = %#v, want %#v", resolved, want)
+	}
+
+	// Cached stdin allows `-l -` and `--dict -` (or duplicate `-l -`) without draining.
+	cached := toolargs.CacheStdin(strings.NewReader("http://127.0.0.1:1\n"))
+	first, err := toolargs.ReadTargetLines(t.Context(), "-", cached)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first ReadTargetLines = %v, %v", first, err)
+	}
+	second, err := toolargs.ReadTargetLines(t.Context(), "-", cached)
+	if err != nil || !reflect.DeepEqual(second, first) {
+		t.Fatalf("second ReadTargetLines = %v, %v, want %v", second, err, first)
 	}
 }

@@ -18,7 +18,7 @@ func (c *Command) execTemplate(ctx context.Context, args []string) (string, erro
 		return "", fmt.Errorf("playwright template: usage: playwright template <file.yaml> <target-url> [--payload k=v ...]")
 	}
 
-	templatePath := args[0]
+	templatePath := c.resolveExecPath(ctx, args[0])
 	targetURL := args[1]
 
 	// Parse --payload flags.
@@ -33,8 +33,13 @@ func (c *Command) execTemplate(ctx context.Context, args []string) (string, erro
 		}
 	}
 
-	// Load and parse the template.
-	tmpl, err := headless.LoadTemplate(templatePath)
+	// Load and parse the template through toolargs so execution.Dir, FD allowlists,
+	// and stream/FIFO inputs are enforced consistently.
+	data, err := readInputFile(ctx, templatePath)
+	if err != nil {
+		return "", fmt.Errorf("playwright template: read template %s: %w", templatePath, err)
+	}
+	tmpl, err := headless.ParseTemplate(data)
 	if err != nil {
 		return "", fmt.Errorf("playwright template: %w", err)
 	}

@@ -4,39 +4,100 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/chainreactors/neutron/operators"
 	neutronhttp "github.com/chainreactors/neutron/protocols/http"
 	"github.com/chainreactors/neutron/templates"
 	sdkneutron "github.com/chainreactors/sdk/neutron"
 	"github.com/chainreactors/sdk/pkg/association"
 	sdktypes "github.com/chainreactors/sdk/pkg/types"
+	"io"
 	"net"
 	nethttp "net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestNormalizeNucleiStyleArgs(t *testing.T) {
-	got := normalizeNucleiStyleArgs([]string{
+	got := toolargs.NormalizeFlags([]string{
 		"-u", "http://127.0.0.1",
 		"-tags", "cve,rce",
 		"-severity=high,critical",
 		"-rl", "20",
 		"-eid", "skip-me",
-	})
+		"-list", "targets.txt",
+	}, neutronKnownFlags, neutronFlagAliases)
 	want := []string{
 		"-u", "http://127.0.0.1",
 		"--tags", "cve,rce",
 		"--severity=high,critical",
 		"--rate-limit", "20",
 		"--exclude-id", "skip-me",
+		"--list", "targets.txt",
 	}
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
-		t.Fatalf("normalizeNucleiStyleArgs() = %#v, want %#v", got, want)
+		t.Fatalf("NormalizeFlags() = %#v, want %#v", got, want)
+	}
+}
+
+func TestNeutronNucleiStyleFileFlagsAndEmptyStdinList(t *testing.T) {
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "targets.txt"), []byte(srv.URL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := New(newTestNeutronEngine(t, testTemplate("low-info", "low", "info", "")), nil)
+	cmd.SetWorkDir(t.TempDir())
+
+	// Single-dash nuclei-style -list and -output must resolve against execution.Dir.
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-list", "targets.txt", "-output", "out.txt", "-id", "low-info"},
+		Dir:    dir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("neutron -list targets.txt -output out.txt failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out.txt")); err != nil {
+		t.Fatalf("neutron -output out.txt not written in execution.Dir: %v", err)
+	}
+
+	// Empty stdin stream list (-l -) returns cleanly without error.
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "-", "-id", "low-info"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("# comment only\n\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("neutron -l - on empty stdin returned error: %v", err)
+	}
+
+	// Writing -o /dev/stderr routes to execution.Stderr instead of host stderr.
+	var stderr bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-i", srv.URL, "-o", "/dev/stderr", "-id", "low-info"},
+		Dir:    dir,
+		Stdout: io.Discard,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("neutron -o /dev/stderr failed: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "completed targets=1") {
+		t.Fatalf("neutron -o /dev/stderr stderr = %q", stderr.String())
 	}
 }
 
@@ -161,7 +222,7 @@ http:
 	}
 
 	proxyURL := "http://" + listener.Addr().String()
-	loaded, err := loadNeutronTemplatePaths([]string{path}, proxyURL)
+	loaded, err := loadNeutronTemplatePaths(t.Context(), []string{path}, nil, proxyURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,5 +336,156 @@ func TestCommandStatsIncludeErrorSamples(t *testing.T) {
 	out := output.String()
 	if !strings.Contains(out, "errors=1 error_samples=[unreachable-check "+target+": ") {
 		t.Fatalf("output = %q, want error sample for unreachable target", out)
+	}
+
+	var stdout, stderr bytes.Buffer
+	_, err = cmd.Run(context.Background(), &coretool.Execution{Args: []string{"-u", target, "--id", "unreachable-check", "--timeout", "2", "--json"}, Stdout: &stdout, Stderr: &stderr})
+	if err != nil {
+		t.Fatalf("Run(--json) error = %v", err)
+	}
+	if strings.Contains(stdout.String(), "[neutron] completed") {
+		t.Fatalf("json stdout = %q, want no stats line", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "errors=1 error_samples=[unreachable-check "+target+": ") {
+		t.Fatalf("json stderr = %q, want stats line with error sample", stderr.String())
+	}
+}
+
+func TestNeutronTemplateAndOutputFDAllowlistAndStdinTemplate(t *testing.T) {
+	tmplYAML := `id: stdin-poc
+info:
+  name: stdin-poc
+  severity: info
+http:
+  - method: GET
+    path:
+      - '{{BaseURL}}'
+`
+	// 1. -t - reads template from execution.Stdin.
+	loaded, err := loadNeutronTemplatePaths(t.Context(), []string{"-"}, strings.NewReader(tmplYAML), "")
+	if err != nil {
+		t.Fatalf("loadNeutronTemplatePaths(-): %v", err)
+	}
+	if len(loaded) != 1 || loaded[0].Id != "stdin-poc" {
+		t.Fatalf("loaded = %#v, want [stdin-poc]", loaded)
+	}
+
+	// 2. Unforwarded /dev/fd/N must be rejected on both -t and -o under WithAllowedFDs.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	engine := newTestNeutronEngine(t, testTemplate("dummy", "info", "test"))
+	cmd := New(engine, nil)
+	for _, args := range [][]string{
+		{"-i", "http://127.0.0.1:1", "-t", fmt.Sprintf("/dev/fd/%d", r.Fd())},
+		{"-i", "http://127.0.0.1:1", "-o", fmt.Sprintf("/dev/fd/%d", w.Fd())},
+		{"-i", "http://127.0.0.1:1", "-o", "/dev/stdin"},
+	} {
+		var out bytes.Buffer
+		if _, err := cmd.Run(guarded, &coretool.Execution{Args: args, Stdout: &out, Stderr: &out}); err == nil {
+			t.Fatalf("neutron %v succeeded under WithAllowedFDs guard", args)
+		}
+	}
+}
+
+func TestNeutronInputFlagPositionalArgsCachedStdinAndSymlinkOutput(t *testing.T) {
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		_, _ = w.Write([]byte("matched-body"))
+	}))
+	defer srv.Close()
+
+	tmpl := &templates.Template{
+		Id: "body-match",
+		Info: templates.Info{
+			Name:     "Body Match",
+			Severity: "low",
+		},
+		RequestsHTTP: []*neutronhttp.Request{
+			{
+				Method: "GET",
+				Path:   []string{"{{BaseURL}}"},
+				Operators: operators.Operators{
+					Matchers: []*operators.Matcher{
+						{Type: "word", Words: []string{"matched-body"}},
+					},
+				},
+			},
+		},
+	}
+	engine := newTestNeutronEngine(t, tmpl)
+	cmd := New(engine, nil)
+	dir := t.TempDir()
+
+	// 1. Single-dash `-input <url>` normalizes to `--input` rather than `-i nput`.
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-input", srv.URL, "-id", "body-match", "-j"},
+		Dir:    dir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("neutron -input failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "body-match") {
+		t.Fatalf("neutron -input did not scan %s: %s", srv.URL, out.String())
+	}
+
+	// 2. Unexpected positional arguments must be rejected instead of silently ignored.
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-i", srv.URL, "stray-arg"},
+		Dir:    dir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err == nil || !strings.Contains(err.Error(), "unexpected positional") {
+		t.Fatalf("neutron stray positional arg err = %v, want unexpected positional error", err)
+	}
+
+	// 3. Repeated stdin consumers (`-t - -t -`) share cached stdin instead of draining to empty.
+	tmplYAML := "id: stdin-tmpl\ninfo:\n  name: Stdin Tmpl\n  severity: low\nhttp:\n  - method: GET\n    path:\n      - \"{{BaseURL}}\"\n    matchers:\n      - type: word\n        words:\n          - matched-body\n"
+	out.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-i", srv.URL, "-t", "-", "-t", "-", "-j"},
+		Dir:    dir,
+		Stdin:  strings.NewReader(tmplYAML),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("neutron -t - -t - failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "stdin-tmpl") {
+		t.Fatalf("neutron -t - -t - missed stdin template match: %s", out.String())
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// 4. Symlink `-o` pointing to an unforwarded /dev/fd/N must be rejected under WithAllowedFDs.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	fdLink := filepath.Join(dir, "out-fd-link")
+	if err := os.Symlink(fmt.Sprintf("/dev/fd/%d", w.Fd()), fdLink); err != nil {
+		t.Fatal(err)
+	}
+	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	out.Reset()
+	if _, err := cmd.Run(guarded, &coretool.Execution{
+		Args:   []string{"-i", srv.URL, "-id", "body-match", "-o", "out-fd-link"},
+		Dir:    dir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err == nil || !strings.Contains(err.Error(), "not forwarded") {
+		t.Fatalf("neutron -o <fd-symlink> err = %v, want unforwarded FD error", err)
 	}
 }

@@ -291,7 +291,7 @@ func TestRetryWaitHonorsCancellation(t *testing.T) {
 				t.Fatal(err)
 			}
 			started := time.Now()
-			err = New().do(ctx, r, coretool.Egress{}, "", io.Discard, stderr)
+			err = New().do(ctx, r, coretool.Egress{}, "", nil, io.Discard, stderr)
 			if !errors.Is(err, wantErr) || calls.Load() != 1 || time.Since(started) > 2*time.Second {
 				t.Fatalf("retry ignored cancellation: calls=%d elapsed=%s error=%v", calls.Load(), time.Since(started), err)
 			}
