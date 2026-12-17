@@ -62,9 +62,8 @@ type Hub struct {
 	authMu    sync.RWMutex
 	auth      func(*http.Request) error
 
-	correlationMu             sync.RWMutex
-	correlations              map[string]*correlationLease
-	unattributedConnectErrors atomic.Int64
+	correlationMu sync.RWMutex
+	correlations  map[string]*correlationLease
 }
 
 // State returns the live egress selection capability. Lifecycle remains owned
