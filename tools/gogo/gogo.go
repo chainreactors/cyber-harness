@@ -60,6 +60,7 @@ func (c *Command) QuickReference() string {
   -f <file>      Output filename
   -O <format>    File output format (JSON Lines: jl)
   -C             Disable compressed file output; use for readable JSON Lines
+  --path <dir>   Directory for auto-named result files (--af, --hf, smart modes, workflows); defaults to the execution directory
   -j <json-file> Previous-results JSON input file (value required; not output)
   -P port        Print the current runtime port presets
   NOTE: Do not infer top100/top1000/top2k/top12k/full as port presets from another release; use -P port for the current runtime list.
@@ -163,10 +164,15 @@ func (c *Command) injectProxyURL(args []string, proxy string) []string {
 	return toolargs.InsertBeforeDoubleDash(args, "--proxy", proxy)
 }
 
-// normalizeArgs resolves native file arguments against the task directory.
+// normalizeArgs resolves native file arguments against the task directory and
+// defaults --path, the directory of gogo's auto-named result files, to it.
 func normalizeArgs(args []string, workDir string) []string {
 	args = toolargs.ResolveRelativePaths(args, gogoFileFlags, gogoValueFlags, workDir)
-	return toolargs.ResolveRelativeExistingPaths(args, gogoExistingFileFlags, gogoValueFlags, workDir)
+	args = toolargs.ResolveRelativeExistingPaths(args, gogoExistingFileFlags, gogoValueFlags, workDir)
+	if workDir == "" || toolargs.HasAnyFlag(args, gogoPathFlags, gogoValueFlags) {
+		return args
+	}
+	return toolargs.InsertBeforeDoubleDash(args, "--path", workDir)
 }
 
 func expandGogoStdinFlags(args []string) []string {
@@ -272,6 +278,8 @@ var gogoFileFlags = map[string]bool{
 	"--port-config":  true,
 	"--ff":           true,
 }
+
+var gogoPathFlags = map[string]bool{"--path": true}
 
 var gogoExistingFileFlags = map[string]bool{
 	"-w": true, "--workflow": true,
