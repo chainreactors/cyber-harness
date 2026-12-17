@@ -34,7 +34,7 @@ func inspectDiskPath(value string) (streamPathKind, int, error) {
 		var err error
 		abs, err = filepath.Abs(value)
 		if err != nil {
-			return streamPathRegular, -1, nil
+			return streamPathRegular, -1, nil //nolint:nilerr // An unresolvable path is opened as a regular file so the open itself reports the error.
 		}
 		abs = path.Clean(filepath.ToSlash(abs))
 	}
@@ -68,7 +68,7 @@ func inspectDiskPath(value string) (streamPathKind, int, error) {
 		}
 		info, err := os.Lstat(next)
 		if err != nil {
-			return streamPathRegular, -1, nil
+			return streamPathRegular, -1, nil //nolint:nilerr // An unresolvable path is opened as a regular file so the open itself reports the error.
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			hops++
@@ -77,7 +77,7 @@ func inspectDiskPath(value string) (streamPathKind, int, error) {
 			}
 			target, rerr := os.Readlink(next)
 			if rerr != nil {
-				return streamPathRegular, -1, nil
+				return streamPathRegular, -1, nil //nolint:nilerr // An unresolvable path is opened as a regular file so the open itself reports the error.
 			}
 			targetParts := splitSlashComponents(target)
 			if strings.HasPrefix(target, "/") {
@@ -205,7 +205,7 @@ func (f *nonblockFIFO) acquire() (fd, wakeR int, ok bool) {
 func (f *nonblockFIFO) release() {
 	f.mu.Lock()
 	f.refs--
-	var closeFD, closeR, closeW int = -1, -1, -1
+	closeFD, closeR, closeW := -1, -1, -1
 	if f.closed && f.refs == 0 {
 		closeFD, closeR, closeW = f.fd, f.wakeR, f.wakeW
 		f.fd, f.wakeR, f.wakeW = -1, -1, -1
@@ -231,7 +231,7 @@ func (f *nonblockFIFO) Close() error {
 	f.closed = true
 	stop := f.stopCancel
 	f.stopCancel = nil
-	var closeFD, closeR, closeW int = -1, -1, -1
+	closeFD, closeR, closeW := -1, -1, -1
 	if f.refs == 0 {
 		closeFD, closeR, closeW = f.fd, f.wakeR, f.wakeW
 		f.fd, f.wakeR, f.wakeW = -1, -1, -1
