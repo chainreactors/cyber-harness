@@ -3,6 +3,7 @@ package playwright
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -567,6 +568,98 @@ func TestIntegration_DiscoverKatanaHooks(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("discover output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestExecute_HelpFlags(t *testing.T) {
+	cmd := New(t.TempDir())
+	want := cmd.Usage() + "\n"
+
+	for _, args := range [][]string{
+		{"--help"},
+		{"-h"},
+		{"help"},
+		{"open", "--help"},
+		{"open", "-h"},
+		{"screenshot", "--help"},
+		{"-s", "s1", "open", "--help"},
+	} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			_, err := cmd.Run(context.Background(), &coretool.Execution{Args: args, Stdout: &stdout, Stderr: &stderr})
+			if err != nil {
+				t.Fatalf("Run(%v) error = %v", args, err)
+			}
+			if stdout.String() != want {
+				t.Fatalf("Run(%v) stdout mismatch", args)
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("Run(%v) stderr = %q, want empty", args, stderr.String())
+			}
+		})
+	}
+
+	var out bytes.Buffer
+	_, err := cmd.Run(context.Background(), &coretool.Execution{
+		Args:   []string{"evaluate", "--script", "-h"},
+		Stdout: &out,
+		Stderr: &out,
+	})
+	if err == nil || !strings.Contains(err.Error(), "URL is required") {
+		t.Fatalf("evaluate --script -h error = %v, want URL is required", err)
+	}
+}
+
+func TestIsNavigationInterruptedError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "timeout", err: errors.New("context deadline exceeded"), want: false},
+		{name: "cdp -32000", err: errors.New("{-32000 Inspected target navigated or closed }"), want: true},
+		{name: "navigated or closed", err: errors.New("Inspected target navigated or closed"), want: true},
+		{name: "context destroyed", err: errors.New("Execution context was destroyed."), want: true},
+		{name: "cannot find context", err: errors.New("Cannot find context with specified id"), want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isNavigationInterruptedError(tt.err); got != tt.want {
+				t.Fatalf("isNavigationInterruptedError(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIntegration_GotoJSRedirect(t *testing.T) {
+	skipIfNoBrowser(t)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><script>window.location.replace("/landed");</script></head><body>redirecting</body></html>`)
+	})
+	mux.HandleFunc("/landed", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Landed</title></head><body><main>Redirect landed content</main></body></html>`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cmd := New(t.TempDir())
+	defer cmd.Close()
+
+	out := execString(t, cmd, context.Background(), []string{"goto", srv.URL})
+	if !strings.Contains(out, "Redirect landed content") {
+		t.Fatalf("expected landed page content after JS redirect, got:\n%s", out)
+	}
+	if !strings.Contains(out, "/landed") {
+		t.Fatalf("expected landed URL in output, got:\n%s", out)
 	}
 }
 

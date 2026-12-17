@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -559,5 +560,93 @@ func TestProtonStdinRequiresContent(t *testing.T) {
 				t.Fatalf("stdin content was not scanned: output=%s error=%v", output.String(), err)
 			}
 		})
+	}
+}
+
+func TestProtonCategoriesAllCommaAndRepeated(t *testing.T) {
+	dir := t.TempDir()
+	sampleFile := writeFile(t, dir, "sample.txt", "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\nGITHUB_TOKEN=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij\n")
+	cmd := protoncmd.NewCommand(dir, resources.Config, nil, "", nil)
+
+	listTemplates := func(args ...string) []string {
+		t.Helper()
+		var out bytes.Buffer
+		fullArgs := append([]string{"--template-list", "-j"}, args...)
+		if _, err := cmd.Run(t.Context(), &coretool.Execution{Args: fullArgs, Dir: dir, Stdout: &out, Stderr: io.Discard}); err != nil {
+			t.Fatalf("proton %v error = %v", fullArgs, err)
+		}
+		var ids []string
+		for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var entry struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				t.Fatalf("invalid template JSON %q: %v", line, err)
+			}
+			ids = append(ids, entry.ID)
+		}
+		sort.Strings(ids)
+		return ids
+	}
+
+	keysOnly := listTemplates("-c", "keys")
+	allIDs := listTemplates("-c", "all")
+	commaIDs := listTemplates("-c", "keys,spray")
+	repeatedIDs := listTemplates("-c", "keys", "-c", "spray")
+
+	if len(allIDs) <= len(keysOnly) {
+		t.Fatalf("expected -c all (%d rules) to include more rules than -c keys (%d rules)", len(allIDs), len(keysOnly))
+	}
+	if strings.Join(allIDs, ",") != strings.Join(commaIDs, ",") {
+		t.Fatalf("-c all (%d) and -c keys,spray (%d) produced different rule sets", len(allIDs), len(commaIDs))
+	}
+	if strings.Join(allIDs, ",") != strings.Join(repeatedIDs, ",") {
+		t.Fatalf("-c all (%d) and -c keys -c spray (%d) produced different rule sets", len(allIDs), len(repeatedIDs))
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "all", args: []string{"-i", sampleFile, "-c", "all"}},
+		{name: "comma", args: []string{"-i", sampleFile, "-c", "keys,spray"}},
+		{name: "repeated", args: []string{"-i", sampleFile, "-c", "keys", "-c", "spray"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if _, err := cmd.Run(t.Context(), &coretool.Execution{Args: tc.args, Dir: dir, Stdout: &out, Stderr: io.Discard}); err != nil {
+				t.Fatalf("proton %v error = %v", tc.args, err)
+			}
+			if !strings.Contains(out.String(), "AKIAIOSFODNN7EXAMPLE") {
+				t.Fatalf("proton %v did not report expected finding:\n%s", tc.args, out.String())
+			}
+		})
+	}
+
+	var out bytes.Buffer
+	_, err := cmd.Run(t.Context(), &coretool.Execution{Args: []string{"-i", sampleFile, "-c", "nonexistent"}, Dir: dir, Stdout: &out, Stderr: io.Discard})
+	if err == nil {
+		t.Fatal("expected error for unknown category")
+	}
+	if !strings.Contains(err.Error(), "no rules loaded") || !strings.Contains(err.Error(), "builtin categories: keys, spray, all") {
+		t.Fatalf("unexpected error for unknown category: %v", err)
+	}
+}
+
+func TestProtonMissingTemplatePathReportsPath(t *testing.T) {
+	dir := t.TempDir()
+	sampleFile := writeFile(t, dir, "sample.txt", "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n")
+	cmd := protoncmd.NewCommand(dir, resources.Config, nil, "", nil)
+
+	_, err := cmd.Run(t.Context(), &coretool.Execution{Args: []string{"-i", sampleFile, "-t", "missing-rules.yaml"}, Dir: dir, Stdout: io.Discard, Stderr: io.Discard})
+	if err == nil {
+		t.Fatal("expected error for missing template path")
+	}
+	want := filepath.Join(dir, "missing-rules.yaml") + " does not exist"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v, want it to contain %q", err, want)
 	}
 }

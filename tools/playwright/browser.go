@@ -296,6 +296,13 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	sub := args[0]
 	subArgs := args[1:]
 
+	if isHelpArg(sub) || sub == "help" || (len(subArgs) > 0 && isHelpArg(subArgs[0])) {
+		if execution.Stdout != nil {
+			fmt.Fprint(execution.Stdout, c.Usage()+"\n")
+		}
+		return nil, nil
+	}
+
 	if globalSession != "" {
 		subArgs = c.injectGlobalSession(sub, subArgs, globalSession)
 	}
@@ -729,15 +736,67 @@ func applyContextFlags(page *rod.Page, opts commonOpts) error {
 	return nil
 }
 
-// navigateTo navigates to URL and waits for the page to stabilize.
+const navRedirectSettleTimeout = 5 * time.Second
+
+func isNavigationInterruptedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, marker := range []string{
+		"-32000",
+		"Inspected target navigated or closed",
+		"Execution context was destroyed",
+		"Cannot find context with specified id",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func waitPageLoad(page *rod.Page) error {
+	err := page.WaitLoad()
+	if err == nil {
+		return nil
+	}
+	if !isNavigationInterruptedError(err) {
+		return fmt.Errorf("wait load: %w", err)
+	}
+	if page.GetContext().Err() != nil {
+		return fmt.Errorf("wait load: %w", err)
+	}
+
+	settleCtx, cancel := context.WithTimeout(page.GetContext(), navRedirectSettleTimeout)
+	defer cancel()
+	settlePage := page.Context(settleCtx)
+
+	for range 2 {
+		retryErr := settlePage.WaitLoad()
+		if retryErr == nil {
+			_ = settlePage.WaitStable(waitStableDur)
+			return nil
+		}
+		if !isNavigationInterruptedError(retryErr) {
+			break
+		}
+	}
+
+	_ = settlePage.WaitStable(waitStableDur)
+	if info, infoErr := settlePage.Info(); infoErr == nil && info != nil {
+		return nil
+	}
+	return fmt.Errorf("wait load: page navigated away or closed during load: %w", err)
+}
+
 func navigateTo(page *rod.Page, url string) error {
 	if err := page.Navigate(url); err != nil {
 		return fmt.Errorf("navigate: %w", err)
 	}
-	if err := page.WaitLoad(); err != nil {
-		return fmt.Errorf("wait load: %w", err)
+	if err := waitPageLoad(page); err != nil {
+		return err
 	}
-	// Give JS a moment to settle after load event.
 	_ = page.WaitStable(waitStableDur)
 	return nil
 }
@@ -771,7 +830,11 @@ func (c *Command) execGoto(ctx context.Context, args []string) (string, error) {
 		return "", fmt.Errorf("playwright goto: extract text: %w", err)
 	}
 
-	return formatTextOutput(opts.url, text), nil
+	displayURL := opts.url
+	if info, infoErr := page.Info(); infoErr == nil && info != nil && info.URL != "" {
+		displayURL = info.URL
+	}
+	return formatTextOutput(displayURL, text), nil
 }
 
 func (c *Command) execScreenshot(ctx context.Context, args []string) (string, error) {
@@ -1380,6 +1443,10 @@ func parsePDFOpts(args []string, usage string) (pdfOpts, error) {
 		return opts, fmt.Errorf("playwright: URL is required\n\n%s", usage)
 	}
 	return opts, nil
+}
+
+func isHelpArg(arg string) bool {
+	return arg == "-h" || arg == "--help"
 }
 
 // injectGlobalSession prepends the global session name (-s flag or

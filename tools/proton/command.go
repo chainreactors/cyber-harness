@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -172,10 +173,17 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		defer cancel()
 	}
 
+	for _, path := range flags.Templates {
+		if _, statErr := os.Stat(path); errors.Is(statErr, fs.ErrNotExist) {
+			return nil, fmt.Errorf("proton: template path %s does not exist (-t expects a rule file or directory)", path)
+		}
+	}
+	categories := expandProtonCategories(flags.Categories)
+
 	// --- Build engine via SDK (template loading + filtering) ---
 	cfg := sdkproton.NewConfig().
 		WithTextOnly(!flags.Bin).
-		WithCategories(flags.Categories...).
+		WithCategories(categories...).
 		WithTemplatePaths(flags.Templates...).
 		WithTags(flags.Tags...).
 		WithExcludeTags(flags.ExcludeTags...).
@@ -200,7 +208,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	}
 	scanner := engine.Scanner()
 	if scanner == nil || len(scanner.Groups) == 0 {
-		return nil, fmt.Errorf("proton: no rules loaded (check -c, -t, or -e flags)")
+		return nil, fmt.Errorf("proton: no rules loaded (builtin categories: keys, spray, all; check -c, -t, or -e flags)")
 	}
 
 	// --- Template list mode ---
@@ -570,6 +578,39 @@ func (f severityFilter) allow(sev string) bool {
 		return f.include[s]
 	}
 	return true
+}
+
+var protonBuiltinCategories = []string{"keys", "spray"}
+
+func expandProtonCategories(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(protonBuiltinCategories))
+	out := make([]string, 0, len(raw))
+	add := func(cat string) {
+		if _, dup := seen[cat]; dup {
+			return
+		}
+		seen[cat] = struct{}{}
+		out = append(out, cat)
+	}
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			cat := strings.TrimSpace(strings.ToLower(part))
+			if cat == "" {
+				continue
+			}
+			if cat == "all" {
+				for _, builtin := range protonBuiltinCategories {
+					add(builtin)
+				}
+				continue
+			}
+			add(cat)
+		}
+	}
+	return out
 }
 
 func toSet(items []string) map[string]bool {

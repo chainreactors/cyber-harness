@@ -17,6 +17,7 @@ import (
 	toolpb "github.com/chainreactors/cyber/aop/tool"
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/core/truncate"
 	scanengine "github.com/chainreactors/cyber/tools/scan/engine"
 	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/chainreactors/neutron/templates"
@@ -61,6 +62,11 @@ type neutronFlags struct {
 	RestrictTemplates bool     `long:"restrict-templates" description:"Use only templates from --templates instead of merging with embedded templates"`
 	Debug             bool     `long:"debug" description:"Enable debug logging"`
 }
+
+const (
+	neutronMaxErrorSamples   = 3
+	neutronMaxErrorSampleLen = 160
+)
 
 type neutronSummary struct {
 	Targets   int
@@ -216,6 +222,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	jsonOutput := flags.JSON || flags.JSONL
 	statsEnabled := (flags.Stats || !flags.NoStats) && !flags.NoStats
 	results := make([]*sdktypes.TemplateResult, 0, len(targets)*len(selected))
+	errSamples := truncate.NewSamples(neutronMaxErrorSamples, neutronMaxErrorSampleLen)
 
 	for _, target := range targets {
 		targetOpts := opts
@@ -232,10 +239,11 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 				continue
 			}
 			summary.Executed++
-			if result.Error() != nil {
-				summary.Errors++
-			}
 			record := result.TemplateResult(target)
+			if resultErr := result.Error(); resultErr != nil {
+				summary.Errors++
+				errSamples.Add(record.TemplateID + " " + target + ": " + resultErr.Error())
+			}
 			results = append(results, record)
 			if record.Matched {
 				summary.Matched++
@@ -253,8 +261,12 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	}
 
 	if statsEnabled && !flags.Silent && !jsonOutput {
-		line := fmt.Sprintf("[neutron] completed targets=%d templates=%d executed=%d matched=%d errors=%d\n",
+		line := fmt.Sprintf("[neutron] completed targets=%d templates=%d executed=%d matched=%d errors=%d",
 			summary.Targets, summary.Templates, summary.Executed, summary.Matched, summary.Errors)
+		if samples := errSamples.Items(); len(samples) > 0 {
+			line += fmt.Sprintf(" error_samples=[%s]", strings.Join(samples, "; "))
+		}
+		line += "\n"
 		sb.WriteString(line)
 		fmt.Fprint(execution.Stdout, line)
 	}

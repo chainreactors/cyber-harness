@@ -3,6 +3,7 @@ package spray
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -237,4 +238,166 @@ func TestRunReadsURLFileFromExecutionDir(t *testing.T) {
 	if !strings.Contains(output.String(), server.URL) {
 		t.Fatalf("Run() did not scan the URL file from the execution directory:\n%s", output.String())
 	}
+}
+
+func TestRunZeroHitsWithProxy502ReportsErrorSummary(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream gateway error", http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+
+	cmd := New(nil)
+	cmd.SetWorkDir(t.TempDir())
+
+	t.Run("text mode writes summary to stdout", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		_, err := cmd.Run(context.Background(), &coretool.Execution{
+			Args:   []string{"-u", "http://127.0.0.1:1", "--proxy", proxy.URL, "-T", "2", "-t", "2"},
+			Stdout: &stdout,
+			Stderr: &stderr,
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		got := stdout.String()
+		if strings.TrimSpace(got) == "" {
+			t.Fatal("expected non-empty summary when all requests fail through proxy")
+		}
+		if !strings.Contains(got, "[spray] completed: 0 hits, requests=") || !strings.Contains(got, ", errors=") {
+			t.Fatalf("stdout = %q, want zero-hit error summary", got)
+		}
+		if !strings.Contains(got, "502") {
+			t.Fatalf("stdout = %q, want 502 error sample", got)
+		}
+	})
+
+	t.Run("json mode keeps stdout clean and writes summary to stderr", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		_, err := cmd.Run(context.Background(), &coretool.Execution{
+			Args:   []string{"-u", "http://127.0.0.1:1", "--proxy", proxy.URL, "-T", "2", "-t", "2", "-j"},
+			Stdout: &stdout,
+			Stderr: &stderr,
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("json mode stdout must remain empty on 0 hits, got %q", stdout.String())
+		}
+		gotErr := stderr.String()
+		if !strings.Contains(gotErr, "[spray] completed: 0 hits, requests=") || !strings.Contains(gotErr, ", errors=") || !strings.Contains(gotErr, "502") {
+			t.Fatalf("stderr = %q, want zero-hit error summary with 502 sample", gotErr)
+		}
+	})
+}
+
+func TestRunZeroHitsBruteInitFailureReportsSummary(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream gateway error", http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+
+	dir := t.TempDir()
+	dictPath := filepath.Join(dir, "dict.txt")
+	if err := os.WriteFile(dictPath, []byte("admin\nlogin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := New(nil)
+	cmd.SetWorkDir(dir)
+
+	var stdout, stderr bytes.Buffer
+	_, err := cmd.Run(context.Background(), &coretool.Execution{
+		Args:   []string{"-u", "http://127.0.0.1:1", "-d", "dict.txt", "--proxy", proxy.URL, "-T", "2", "-t", "2"},
+		Dir:    dir,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	got := stdout.String()
+	if !strings.Contains(got, "[spray] completed: 0 hits, requests=") || !strings.Contains(got, ", errors=") || !strings.Contains(got, "502") {
+		t.Fatalf("stdout = %q, want brute init error summary with 502 sample", got)
+	}
+}
+
+func TestRunJSONModeStdoutRemainsValidJSONL(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><head><title>OK</title></head><body>ok</body></html>"))
+	}))
+	defer server.Close()
+
+	cmd := New(nil)
+	cmd.SetWorkDir(t.TempDir())
+
+	var stdout, stderr bytes.Buffer
+	_, err := cmd.Run(context.Background(), &coretool.Execution{
+		Args:   []string{"-u", server.URL, "-j"},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		t.Fatalf("expected at least one JSONL hit, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	for i, line := range lines {
+		var row map[string]any
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			t.Fatalf("line %d is not valid JSON (%q): %v", i+1, line, err)
+		}
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("expected empty stderr on successful hit, got %q", stderr.String())
+	}
+}
+
+func TestRunZeroHitsNoErrorsReportsSummary(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	cmd := New(nil)
+	cmd.SetWorkDir(t.TempDir())
+
+	t.Run("text mode writes zero-hit summary to stdout", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		_, err := cmd.Run(context.Background(), &coretool.Execution{
+			Args:   []string{"-u", server.URL, "--offset", "5"},
+			Stdout: &stdout,
+			Stderr: &stderr,
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if got, want := stdout.String(), "[spray] completed: 0 hits, requests=1 (no matching endpoints)\n"; got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("stderr = %q, want empty", stderr.String())
+		}
+	})
+
+	t.Run("json mode writes zero-hit summary to stderr only", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		_, err := cmd.Run(context.Background(), &coretool.Execution{
+			Args:   []string{"-u", server.URL, "--offset", "5", "-j"},
+			Stdout: &stdout,
+			Stderr: &stderr,
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("json mode stdout = %q, want empty", stdout.String())
+		}
+		if got, want := stderr.String(), "[spray] completed: 0 hits, requests=1 (no matching endpoints)\n"; got != want {
+			t.Fatalf("stderr = %q, want %q", got, want)
+		}
+	})
 }

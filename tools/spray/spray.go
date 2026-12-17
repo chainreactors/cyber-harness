@@ -6,17 +6,23 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"strings"
+	"sync"
 
 	aop "github.com/chainreactors/cyber/aop"
 	toolpb "github.com/chainreactors/cyber/aop/tool"
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/core/truncate"
 	scanengine "github.com/chainreactors/cyber/tools/scan/engine"
 	"github.com/chainreactors/cyber/tools/toolargs"
+	"github.com/chainreactors/logs"
 	"github.com/chainreactors/sdk/spray"
 	spraycore "github.com/chainreactors/spray/core"
+	sprayhttp "github.com/chainreactors/spray/core/ihttp"
 	"github.com/chainreactors/utils/parsers"
+	goflags "github.com/jessevdk/go-flags"
 )
 
 type Command struct {
@@ -91,13 +97,21 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	if err != nil {
 		return nil, fmt.Errorf("spray: %w", err)
 	}
-	var buf bytes.Buffer
 	jsonOut := toolargs.BoolFlagEnabled(args, "-j") || toolargs.BoolFlagEnabled(args, "--json")
 	if c.engine != nil {
 		c.engine.InstallResourceProvider()
 	}
 	egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
 	args = c.injectProxyURL(args, egress.ProxyURL)
+	scanArgs := withDefaultScannerFlags(args)
+	if debug {
+		return nil, c.runWithArgs(ctx, execution, scanArgs, stdinURLs, true, jsonOut)
+	}
+	return nil, c.runQuietScan(ctx, execution, scanArgs, stdinURLs, jsonOut)
+}
+
+func (c *Command) runWithArgs(ctx context.Context, execution *coretool.Execution, scanArgs, stdinURLs []string, debug, jsonOut bool) error {
+	var buf syncBuffer
 	runOpts := spraycore.RunOptions{
 		Output:        &buf,
 		DefaultConfig: ".spray.yaml",
@@ -130,6 +144,9 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 			return nil
 		},
 		OnResult: func(r *parsers.SprayResult) {
+			if r == nil {
+				return
+			}
 			c.EmitArtifactCtx(ctx, "spray", toolpb.ArtifactKindWeb, r.UrlString, r)
 			if debug {
 				// spray core prints results itself when not quiet
@@ -138,17 +155,172 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 			writeResult(execution.Stdout, r, jsonOut)
 		},
 	}
-	if err := spraycore.RunWithArgs(ctx, withDefaultScannerFlags(args), runOpts); err != nil {
-		fmt.Fprint(execution.Stdout, buf.String())
-		return nil, fmt.Errorf("spray: %w", err)
+	if err := spraycore.RunWithArgs(ctx, scanArgs, runOpts); err != nil {
+		if execution.Stdout != nil {
+			fmt.Fprint(execution.Stdout, buf.String())
+		}
+		return fmt.Errorf("spray: %w", err)
 	}
-	fmt.Fprint(execution.Stdout, buf.String())
-	return nil, nil
+	if execution.Stdout != nil {
+		fmt.Fprint(execution.Stdout, buf.String())
+	}
+	return nil
 }
 
-func writeResult(w io.Writer, result *parsers.SprayResult, jsonOutput bool) {
-	if result == nil {
-		return
+func (c *Command) runQuietScan(ctx context.Context, execution *coretool.Execution, scanArgs, stdinURLs []string, jsonOut bool) error {
+	const defaultConfig = ".spray.yaml"
+	var option spraycore.Option
+	if _, statErr := os.Stat(defaultConfig); statErr == nil {
+		if err := spraycore.LoadConfig(defaultConfig, &option); err != nil {
+			return fmt.Errorf("spray: %w", err)
+		}
+	}
+	parser := goflags.NewParser(&option, goflags.Default&^goflags.PrintErrors)
+	parser.Usage = spraycore.Usage()
+	if _, err := parser.ParseArgs(scanArgs); err != nil {
+		if flagsErr, ok := err.(*goflags.Error); ok && flagsErr.Type == goflags.ErrHelp {
+			if execution.Stdout != nil {
+				fmt.Fprint(execution.Stdout, c.Usage())
+			}
+			return nil
+		}
+		return fmt.Errorf("spray: %w", err)
+	}
+	if option.InitConfig || option.Version || option.PrintPreset || option.Format != "" {
+		return c.runWithArgs(ctx, execution, scanArgs, stdinURLs, false, jsonOut)
+	}
+	if option.Config != "" {
+		if err := spraycore.LoadConfig(option.Config, &option); err != nil {
+			return fmt.Errorf("spray: %w", err)
+		}
+	}
+	if option.Debug {
+		return c.runWithArgs(ctx, execution, scanArgs, stdinURLs, true, jsonOut)
+	}
+	if option.Json {
+		jsonOut = true
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("spray: %w", err)
+	}
+
+	errSamples := truncate.NewSamples(sprayMaxErrorSamples, sprayMaxSampleLen)
+	errWriter := &sprayErrorLogWriter{samples: errSamples}
+	emitted := 0
+	captureLog := logs.NewLogger(logs.ErrorLevel)
+	captureLog.SetColor(false)
+	captureLog.SetQuiet(true)
+	captureLog.SetOutput(errWriter)
+	captureLog.SuffixFunc = func() string { return "" }
+	captureLog.SetFormatter(map[logs.Level]string{
+		logs.ErrorLevel:     "ERR:%s\n",
+		logs.ImportantLevel: "IMP:%s\n",
+	})
+
+	oldLog := logs.Log
+	logs.Log = captureLog
+	defer func() {
+		logs.Log = oldLog
+	}()
+
+	if c.engine != nil {
+		c.engine.InstallResourceProvider()
+	}
+	option.Quiet = true
+	if len(stdinURLs) > 0 {
+		option.URL = append(option.URL, stdinURLs...)
+	}
+	if err := option.Prepare(); err != nil {
+		return fmt.Errorf("spray: %w", err)
+	}
+	if c.engine != nil {
+		if err := c.engine.Init(); err != nil {
+			return fmt.Errorf("spray: %w", err)
+		}
+	}
+
+	runner, err := option.NewRunner()
+	if err != nil {
+		return fmt.Errorf("spray: %w", err)
+	}
+	defer runner.CloseFiles()
+
+	if option.ReadAll || runner.CrawlPlugin {
+		sprayhttp.DefaultMaxBodySize = -1
+	}
+	if option.BakPlugin || option.CommonPlugin || option.ActivePlugin || option.CrawlPlugin || option.Advance {
+		runner.IsCheck = false
+	}
+
+	captureLog.SetLevel(logs.ErrorLevel)
+	captureLog.SetQuiet(false)
+
+	var handlerWg sync.WaitGroup
+	handlerWg.Add(2)
+	go func() {
+		defer handlerWg.Done()
+		for bl := range runner.OutputCh {
+			if runner.DumpFile != nil {
+				runner.DumpFile.SafeWrite(bl.ToJson() + "\n")
+				runner.DumpFile.SafeSync()
+			}
+			if bl.IsValid {
+				if r := bl.SprayResult; r != nil {
+					c.EmitArtifactCtx(ctx, "spray", toolpb.ArtifactKindWeb, r.UrlString, r)
+					if writeResult(execution.Stdout, r, jsonOut) {
+						emitted++
+					}
+				}
+				runner.Output(bl)
+				if bl.Recu {
+					runner.AddRecursive(bl)
+				}
+			} else if r := bl.SprayResult; r != nil && r.ErrString != "" {
+				errSamples.Add(sprayErrorSample(r.UrlString, r.ErrString))
+			}
+			runner.OutWg.Done()
+		}
+	}()
+	go func() {
+		defer handlerWg.Done()
+		for bl := range runner.FuzzyCh {
+			if runner.Fuzzy {
+				runner.Output(bl)
+			}
+			runner.OutWg.Done()
+		}
+	}()
+
+	if runner.IsCheck {
+		runner.RunWithCheck(ctx)
+	} else {
+		runner.RunWithBrute(ctx)
+	}
+	handlerWg.Wait()
+	errWriter.Flush()
+
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("spray: %w", err)
+	}
+
+	stats := runner.Stats()
+	if emitted == 0 {
+		errCount := max(int(stats.Errors), errSamples.Total())
+		summary := formatSprayZeroHitSummary(stats.Requests, errCount, errSamples.Items())
+		target := execution.Stdout
+		if jsonOut {
+			target = execution.Stderr
+		}
+		if target != nil {
+			fmt.Fprint(target, summary)
+		}
+	}
+	return nil
+}
+
+func writeResult(w io.Writer, result *parsers.SprayResult, jsonOutput bool) bool {
+	if w == nil || result == nil {
+		return false
 	}
 	line := result.String()
 	if jsonOutput {
@@ -156,7 +328,97 @@ func writeResult(w io.Writer, result *parsers.SprayResult, jsonOutput bool) {
 	}
 	if line != "" {
 		fmt.Fprintln(w, line)
+		return true
 	}
+	return false
+}
+
+const (
+	sprayMaxErrorSamples = 3
+	sprayMaxSampleLen    = 160
+)
+
+type sprayErrorLogWriter struct {
+	mu      sync.Mutex
+	pending string
+	samples *truncate.Samples
+}
+
+func (w *sprayErrorLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.pending += string(p)
+	for {
+		idx := strings.IndexByte(w.pending, '\n')
+		if idx < 0 {
+			break
+		}
+		line := w.pending[:idx]
+		w.pending = w.pending[idx+1:]
+		w.consumeLineLocked(line)
+	}
+	return len(p), nil
+}
+
+func (w *sprayErrorLogWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if strings.TrimSpace(w.pending) != "" {
+		w.consumeLineLocked(w.pending)
+		w.pending = ""
+	}
+}
+
+func (w *sprayErrorLogWriter) consumeLineLocked(line string) {
+	if msg, ok := strings.CutPrefix(line, "ERR:"); ok {
+		w.samples.Add(extractSprayLogError(msg))
+	}
+}
+
+func extractSprayLogError(raw string) string {
+	if idx := strings.Index(raw, "[err: "); idx >= 0 {
+		rest := raw[idx+len("[err: "):]
+		if end := strings.LastIndexByte(rest, ']'); end >= 0 {
+			rest = rest[:end]
+		}
+		return rest
+	}
+	return raw
+}
+
+func sprayErrorSample(endpoint, errString string) string {
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint == "" || strings.Contains(errString, endpoint) {
+		return errString
+	}
+	return endpoint + ": " + errString
+}
+
+func formatSprayZeroHitSummary(requests int64, errorCount int, samples []string) string {
+	if errorCount == 0 {
+		return fmt.Sprintf("[spray] completed: 0 hits, requests=%d (no matching endpoints)\n", requests)
+	}
+	if len(samples) == 0 {
+		return fmt.Sprintf("[spray] completed: 0 hits, requests=%d, errors=%d\n", requests, errorCount)
+	}
+	return fmt.Sprintf("[spray] completed: 0 hits, requests=%d, errors=%d (samples: %s)\n", requests, errorCount, strings.Join(samples, "; "))
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func (c *Command) injectProxyURL(args []string, proxy string) []string {

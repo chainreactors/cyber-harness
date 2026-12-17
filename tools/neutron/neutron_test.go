@@ -257,3 +257,23 @@ func TestNeutronResultFromExecutionCarriesExchange(t *testing.T) {
 		t.Fatalf("exchange missing from JSON output: %#v", decoded)
 	}
 }
+
+func TestCommandStatsIncludeErrorSamples(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := "http://" + listener.Addr().String()
+	listener.Close()
+
+	cmd := New(newTestNeutronEngine(t, testTemplate("unreachable-check", "info", "probe")), nil)
+	var output bytes.Buffer
+	_, err = cmd.Run(context.Background(), &coretool.Execution{Args: []string{"-u", target, "--id", "unreachable-check", "--timeout", "2"}, Stdout: &output, Stderr: &output})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	out := output.String()
+	if !strings.Contains(out, "errors=1 error_samples=[unreachable-check "+target+": ") {
+		t.Fatalf("output = %q, want error sample for unreachable target", out)
+	}
+}

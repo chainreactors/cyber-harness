@@ -13,6 +13,7 @@ import (
 	katanatypes "github.com/projectdiscovery/katana/pkg/types"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -361,5 +362,25 @@ func TestEmbeddedCrawlerOwnsOutputWithoutChangingProcessState(t *testing.T) {
 	}
 	if rejected.closed != 0 {
 		t.Fatal("failed constructor took caller writer ownership")
+	}
+}
+
+func TestRunReportsRequestErrorSummaryOnStderr(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := "http://" + listener.Addr().String()
+	listener.Close()
+
+	var stdout, stderr bytes.Buffer
+	_, _ = New().Run(context.Background(), &coretool.Execution{
+		Args:   []string{"-u", target, "-d", "1", "-timeout", "2"},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	got := stderr.String()
+	if !strings.Contains(got, "[katana] 1 request errors (samples: "+target) {
+		t.Fatalf("stderr = %q, want request error summary for %s", got, target)
 	}
 }
