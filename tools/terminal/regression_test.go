@@ -679,7 +679,7 @@ func TestTmuxNewSessionHandlesQuotedExternalAndShellBuiltins(t *testing.T) {
 
 	// 1. Quoted args containing '()' stay direct PTY (ShapeTTY).
 	if _, err := tmux.Run(t.Context(), &coretool.Execution{
-		Args:   []string{"new-session", "-d", "-s", "quoted-pty", `sh -c 'echo (quoted-ok)'`},
+		Args:   []string{"new-session", "-d", "-s", "quoted-pty", `sh -c 'echo "(quoted-ok)"'`},
 		Stdout: io.Discard,
 	}); err != nil {
 		t.Fatal(err)
@@ -816,9 +816,9 @@ func TestBridgeProcessSubstitutionAndLiteralFDArgs(t *testing.T) {
 	}
 
 	// 4. LFI/SSRF payloads and literal /dev/stdin or /dev/fd/N strings must arrive verbatim without crashing.
-	payloadCmd := `memory_echo "http://target/read?file=/proc/self/fd/0" "http://target/?p=/dev/stdin" "/dev/stdin" "/dev/fd/3" "file=/proc/self/fd/63"`
+	payloadCmd := `memory_echo "http://target/read?file=/proc/self/fd/0" "http://target/?p=/dev/stdin" "/dev/stdin" "/dev/fd/1000" "file=/proc/self/fd/63"`
 	info, out = runAdapterCommand(t, bash, t.Context(), payloadCmd, bash.workDir)
-	wantPayloads := "http://target/read?file=/proc/self/fd/0 http://target/?p=/dev/stdin /dev/stdin /dev/fd/3 file=/proc/self/fd/63"
+	wantPayloads := "http://target/read?file=/proc/self/fd/0 http://target/?p=/dev/stdin /dev/stdin /dev/fd/1000 file=/proc/self/fd/63"
 	if info.ExitStatus() != 0 || shellOutput(out) != wantPayloads {
 		t.Fatalf("literal FD payloads altered or crashed: exit=%d out=%q want=%q", info.ExitStatus(), shellOutput(out), wantPayloads)
 	}
