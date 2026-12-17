@@ -356,8 +356,16 @@ func (t *BashTool) nativeShellAttachment(parentCtx context.Context, command stri
 			pumpDone = make(chan struct{})
 			var pumpWG sync.WaitGroup
 			pumpWG.Add(2)
-			go func() { defer pumpWG.Done(); defer outReader.closeNow(); _, _ = io.Copy(outDest, outReader) }()
-			go func() { defer pumpWG.Done(); defer errReader.closeNow(); _, _ = io.Copy(errDest, errReader) }()
+			go func() {
+				defer pumpWG.Done()
+				defer func() { _ = outReader.closeNow() }()
+				_, _ = io.Copy(outDest, outReader)
+			}()
+			go func() {
+				defer pumpWG.Done()
+				defer func() { _ = errReader.closeNow() }()
+				_, _ = io.Copy(errDest, errReader)
+			}()
 			go func() { pumpWG.Wait(); _ = sessionOutWrite.Close(); close(pumpDone) }()
 		} else {
 			_ = sessionOutWrite.Close()

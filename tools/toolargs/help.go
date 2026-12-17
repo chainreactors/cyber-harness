@@ -59,7 +59,7 @@ func walkGoFlagsOptions(groups []*goflags.Group, visit func(*goflags.Option)) {
 func isGoFlagsBoolType(tp reflect.Type) bool {
 	for {
 		switch tp.Kind() {
-		case reflect.Slice, reflect.Ptr:
+		case reflect.Slice, reflect.Pointer:
 			tp = tp.Elem()
 		case reflect.Bool:
 			return true

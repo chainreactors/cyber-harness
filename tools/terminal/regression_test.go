@@ -624,7 +624,7 @@ func TestBridgeHideCommandsCloseResurrectionSelfHealAndRegistrySwap(t *testing.T
 		t.Fatal(err)
 	}
 	reader := bufio.NewReader(conn)
-	var exitCode int = -1
+	exitCode := -1
 	for {
 		k, payload, rerr := readFrame(reader)
 		if rerr != nil {
