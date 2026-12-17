@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	// A captcha solve may take the relay's full 150-second limit.
+	// Any data-plane call may take the relay's full 150-second limit
+	// (RELAY_REQUEST_TIMEOUT by default, and the captcha solve's own limit).
 	defaultTimeout = 180 * time.Second
 	maxRequest     = 4 << 20
 	maxResponse    = 16 << 20

@@ -262,6 +262,21 @@ func TestCommandFlags(t *testing.T) {
 	}
 }
 
+// An unreachable page is a 200 with empty title and content; the agent sees
+// why only through fetch_error, so the command must print it.
+func TestCommandShowsFetchError(t *testing.T) {
+	client, _ := fakeRelay(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"title":"","content":"","routed_group":"web_search","fetch_error":"target page fetch timed out"}`)
+	})
+	out, err := runCommand(t, client, "", "fetch-web-page", "https://docs.example.com/advisory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `"fetch_error": "target page fetch timed out"`) {
+		t.Fatalf("fetch-web-page output lacks fetch_error:\n%s", out)
+	}
+}
+
 func TestCommandHelpComesFromTheSpec(t *testing.T) {
 	client, calls := fakeRelay(t, nil)
 	overview, err := runCommand(t, client, "")
