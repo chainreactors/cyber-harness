@@ -671,6 +671,71 @@ func TestIntegration_DiscoverKatanaHooks(t *testing.T) {
 	}
 }
 
+func TestExecute_HelpFlags(t *testing.T) {
+	cmd := New(t.TempDir())
+	want := cmd.Usage() + "\n"
+
+	for _, args := range [][]string{
+		{"--help"},
+		{"-h"},
+		{"help"},
+		{"open", "--help"},
+		{"open", "-h"},
+		{"screenshot", "--help"},
+		{"-s", "s1", "open", "--help"},
+	} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			_, err := cmd.Run(context.Background(), &coretool.Execution{Args: args, Stdout: &stdout, Stderr: &stderr})
+			if err != nil {
+				t.Fatalf("Run(%v) error = %v", args, err)
+			}
+			if stdout.String() != want {
+				t.Fatalf("Run(%v) stdout mismatch", args)
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("Run(%v) stderr = %q, want empty", args, stderr.String())
+			}
+		})
+	}
+
+	var out bytes.Buffer
+	_, err := cmd.Run(context.Background(), &coretool.Execution{
+		Args:   []string{"evaluate", "--script", "-h"},
+		Stdout: &out,
+		Stderr: &out,
+	})
+	if err == nil || !strings.Contains(err.Error(), "URL is required") {
+		t.Fatalf("evaluate --script -h error = %v, want URL is required", err)
+	}
+}
+
+func TestIntegration_GotoAndOpenReportLandedURL(t *testing.T) {
+	skipIfNoBrowser(t)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/landed", http.StatusFound)
+	})
+	mux.HandleFunc("/landed", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Landed</title></head><body><main>Redirect landed content</main></body></html>`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cmd := New(t.TempDir())
+	defer cmd.Close()
+
+	want := "URL: " + srv.URL + "/landed\n"
+	if out := execString(t, cmd, context.Background(), []string{"goto", srv.URL + "/"}); !strings.Contains(out, want) {
+		t.Fatalf("goto output missing %q:\n%s", want, out)
+	}
+	if out := execString(t, cmd, context.Background(), []string{"open", srv.URL + "/", "--session", "landed", "--timeout", "10"}); !strings.Contains(out, want) {
+		t.Fatalf("open output missing %q:\n%s", want, out)
+	}
+}
+
 func TestIntegration_NoSpeedUpDisablesTimerAcceleration(t *testing.T) {
 	skipIfNoBrowser(t)
 

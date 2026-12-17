@@ -303,6 +303,13 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	sub := args[0]
 	subArgs := args[1:]
 
+	if isHelpArg(sub) || sub == "help" || (len(subArgs) > 0 && isHelpArg(subArgs[0])) {
+		if execution.Stdout != nil {
+			fmt.Fprint(execution.Stdout, c.Usage()+"\n")
+		}
+		return nil, nil
+	}
+
 	if globalSession != "" {
 		subArgs = c.injectGlobalSession(sub, subArgs, globalSession)
 	}
@@ -778,7 +785,11 @@ func (c *Command) execGoto(ctx context.Context, args []string) (string, error) {
 		return "", fmt.Errorf("playwright goto: extract text: %w", err)
 	}
 
-	return formatTextOutput(opts.url, text), nil
+	displayURL := opts.url
+	if info, infoErr := page.Info(); infoErr == nil && info != nil && info.URL != "" {
+		displayURL = info.URL
+	}
+	return formatTextOutput(displayURL, text), nil
 }
 
 func (c *Command) execScreenshot(ctx context.Context, args []string) (string, error) {
@@ -1393,6 +1404,10 @@ func parsePDFOpts(args []string, usage string) (pdfOpts, error) {
 		return opts, fmt.Errorf("playwright: URL is required\n\n%s", usage)
 	}
 	return opts, nil
+}
+
+func isHelpArg(arg string) bool {
+	return arg == "-h" || arg == "--help"
 }
 
 // injectGlobalSession prepends the global session name (-s flag or

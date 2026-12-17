@@ -21,6 +21,7 @@ import (
 	toolpb "github.com/chainreactors/cyber/aop/tool"
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/core/truncate"
 	browserutil "github.com/chainreactors/cyber/tools/headless"
 	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/projectdiscovery/goflags"
@@ -194,7 +195,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 
 	// Collect results via a custom output writer that captures all results,
 	// including those from the headless engine which bypasses OnResult.
-	collector := &resultCollector{jsonMode: options.JSON}
+	collector := &resultCollector{jsonMode: options.JSON, errors: truncate.NewSamples(katanaMaxErrorSamples, katanaMaxErrorSampleLen)}
 
 	options.OnResult = func(r katanaoutput.Result) {
 		collector.collect(&r)
@@ -255,6 +256,9 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		if err := writeKatanaOutputFile(ctx, options.OutputFile, lines, execution.Stdout, execution.Stderr); err != nil {
 			return nil, fmt.Errorf("katana: %w", err)
 		}
+	}
+	if total := collector.errors.Total(); total > 0 && execution.Stderr != nil {
+		fmt.Fprintf(execution.Stderr, "[katana] %d request errors (samples: %s)\n", total, strings.Join(collector.errors.Items(), "; "))
 	}
 	if len(failed) > 0 {
 		return nil, fmt.Errorf("katana: %w", errors.Join(failed...))
@@ -772,7 +776,13 @@ type resultCollector struct {
 	seen     map[string]struct{}
 	results  [][]byte
 	jsonMode bool
+	errors   *truncate.Samples
 }
+
+const (
+	katanaMaxErrorSamples   = 3
+	katanaMaxErrorSampleLen = 160
+)
 
 func (c *resultCollector) Close() error { return nil }
 
@@ -783,7 +793,12 @@ func (c *resultCollector) Write(r *katanaoutput.Result) error {
 	return nil
 }
 
-func (c *resultCollector) WriteErr(_ *katanaoutput.Error) error { return nil }
+func (c *resultCollector) WriteErr(e *katanaoutput.Error) error {
+	if e != nil && c.errors != nil {
+		c.errors.Add(e.Endpoint + ": " + e.Error)
+	}
+	return nil
+}
 
 func (c *resultCollector) GetResultCount() int64 {
 	c.mu.Lock()

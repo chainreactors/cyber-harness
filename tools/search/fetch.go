@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,6 +24,8 @@ import (
 const (
 	fetchTimeout   = 60 * time.Second
 	maxFetchBody   = truncate.MaxFetchBody
+	errPreviewLen  = 500
+	errPreviewRead = 32 << 10
 	maxURLLength   = 2000
 	maxRedirects   = 10
 	fetchUserAgent = "Mozilla/5.0 (compatible; cyber/1.0; +https://github.com/chainreactors/cyber-harness)"
@@ -208,6 +211,10 @@ func (c *FetchCommand) Run(ctx context.Context, execution *coretool.Execution) (
 	defer telemetry.RecoverAsError("fetch", &err)
 	args := execution.Args
 	rawURL, extract, err := parseFetchArgs(args)
+	if errors.Is(err, errFetchHelp) {
+		fmt.Fprintln(execution.Stdout, c.Usage())
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -235,6 +242,7 @@ func (c *FetchCommand) Run(ctx context.Context, execution *coretool.Execution) (
 	if err != nil {
 		return nil, err
 	}
+	defer client.CloseIdleConnections()
 	result, redir, err := c.fetchWithRedirects(ctx, client, normalizedURL, 0)
 	if err != nil {
 		return nil, err
@@ -338,7 +346,7 @@ func (c *FetchCommand) fetchWithRedirects(ctx context.Context, client *http.Clie
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, nil, fmt.Errorf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+		return nil, nil, fmt.Errorf("HTTP %d %s%s", resp.StatusCode, http.StatusText(resp.StatusCode), errorBodyPreview(resp))
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetchBody))
@@ -353,6 +361,29 @@ func (c *FetchCommand) fetchWithRedirects(ctx context.Context, client *http.Clie
 		code:        resp.StatusCode,
 		codeText:    http.StatusText(resp.StatusCode),
 	}, nil, nil
+}
+
+func errorBodyPreview(resp *http.Response) string {
+	contentType := resp.Header.Get("Content-Type")
+	if isBinaryContentType(contentType) {
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, errPreviewRead))
+	if err != nil || len(body) == 0 {
+		return ""
+	}
+	if contentType == "" && isBinaryContentType(http.DetectContentType(body)) {
+		return ""
+	}
+	content := string(body)
+	if strings.Contains(contentType, "text/html") || strings.Contains(contentType, "application/xhtml") {
+		content = htmlToMarkdown(content)
+	}
+	preview := truncate.Clip(content, errPreviewLen)
+	if preview == "" {
+		return ""
+	}
+	return "\nBody preview: " + preview
 }
 
 func isRedirectStatus(code int) bool {
@@ -523,11 +554,15 @@ func formatRedirectMessage(redir *redirectInfo) string {
 // Argument parsing
 // ---------------------------------------------------------------------------
 
+var errFetchHelp = errors.New("search fetch: help requested")
+
 func parseFetchArgs(args []string) (rawURL, extract string, err error) {
 	var extractParts []string
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
+		case "-h", "--help":
+			return "", "", errFetchHelp
 		case "--extract":
 			if i+1 >= len(args) {
 				return "", "", fmt.Errorf("search fetch: --extract requires a value")

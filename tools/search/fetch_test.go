@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -323,6 +325,105 @@ func TestFetchExtractHintFiltersContent(t *testing.T) {
 	out := execFetch(t, cmd, []string{server.URL, "--extract", "CVSS"})
 	if !strings.Contains(out, "CVSS 9.8") {
 		t.Fatalf("output = %q, want CVSS section", out)
+	}
+}
+
+func TestFetchHelpFlagPrintsUsage(t *testing.T) {
+	cmd := NewFetchCommand()
+	for _, args := range [][]string{{"--help"}, {"-h"}, {"https://example.com", "--help"}} {
+		if out := execFetch(t, cmd, args); out != cmd.Usage()+"\n" {
+			t.Fatalf("fetch %v output = %q, want usage", args, out)
+		}
+	}
+}
+
+func TestFetchNonSuccessStatusReportsBodyPreview(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("<html><body><script>var x=1;</script><h1>Access denied</h1><p>" + strings.Repeat("blocked ", 200) + "</p></body></html>"))
+	}))
+	defer server.Close()
+
+	var output bytes.Buffer
+	_, err := NewFetchCommand().Run(context.Background(), &coretool.Execution{Args: []string{server.URL}, Stdout: &output, Stderr: &output})
+	if err == nil {
+		t.Fatal("expected error for HTTP 403")
+	}
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "HTTP 403 Forbidden\nBody preview: ") || !strings.Contains(msg, "Access denied") {
+		t.Fatalf("error = %q, want status and body preview", msg)
+	}
+	if strings.Contains(msg, "<h1>") || strings.Contains(msg, "var x=1") {
+		t.Fatalf("error = %q, want HTML converted to text", msg)
+	}
+	if preview := strings.TrimPrefix(msg, "HTTP 403 Forbidden\nBody preview: "); len(preview) > errPreviewLen {
+		t.Fatalf("preview length = %d, want at most %d", len(preview), errPreviewLen)
+	}
+}
+
+func TestErrorBodyPreviewReadsBoundedTextOnly(t *testing.T) {
+	text := &countingReader{r: strings.NewReader("denied " + strings.Repeat("x", 1<<20))}
+	preview := errorBodyPreview(&http.Response{Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(text)})
+	if !strings.HasPrefix(preview, "\nBody preview: denied ") {
+		t.Fatalf("preview = %q, want text preview", preview)
+	}
+	if text.n > errPreviewRead {
+		t.Fatalf("read %d bytes for the preview, want at most %d", text.n, errPreviewRead)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{"declared binary", "application/octet-stream", "denied"},
+		{"undeclared binary", "", "\x00\x01\x02denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}
+			if tc.contentType != "" {
+				resp.Header.Set("Content-Type", tc.contentType)
+			}
+			if preview := errorBodyPreview(resp); preview != "" {
+				t.Fatalf("preview = %q, want none for binary body", preview)
+			}
+		})
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+func TestFetchClosesIdleConnectionsAfterRun(t *testing.T) {
+	closed := make(chan struct{}, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	execFetch(t, NewFetchCommand(), []string{server.URL})
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fetch left its keep-alive connection open after Run returned")
 	}
 }
 

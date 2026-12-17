@@ -433,3 +433,77 @@ func TestSprayTargetlessMultiStdinAndOrderedLists(t *testing.T) {
 	}
 }
 
+func TestRunReportsZeroHitSummary(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "upstream gateway error", http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "dict.txt"), []byte("admin\nlogin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		toStderr bool
+		want     []string
+	}{
+		{"proxy errors", []string{"-u", "http://127.0.0.1:1", "--proxy", proxy.URL, "-T", "2"}, false, []string{", errors=", "502"}},
+		{"proxy errors json", []string{"-u", "http://127.0.0.1:1", "--proxy", proxy.URL, "-T", "2", "-j"}, true, []string{", errors=", "502"}},
+		{"brute init failure", []string{"-u", "http://127.0.0.1:1", "-d", "dict.txt", "--proxy", proxy.URL, "-T", "2"}, false, []string{", init_failures=1", "502"}},
+		{"no errors", []string{"-u", server.URL, "--offset", "5"}, false, []string{", errors=0\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if _, err := New(nil).Run(context.Background(), &coretool.Execution{
+				Args:   tc.args,
+				Dir:    dir,
+				Stdout: &stdout,
+				Stderr: &stderr,
+			}); err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			summary, other := stdout.String(), stderr.String()
+			if tc.toStderr {
+				summary, other = other, summary
+			}
+			if other != "" {
+				t.Fatalf("unexpected output on the other stream: %q", other)
+			}
+			if !strings.HasPrefix(summary, "[spray] completed: 0 hits, requests=") {
+				t.Fatalf("summary = %q, want zero-hit summary", summary)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(summary, want) {
+					t.Fatalf("summary = %q, want %q", summary, want)
+				}
+			}
+		})
+	}
+}
+
+func TestRunWithHitsPrintsNoSummary(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><head><title>OK</title></head><body>ok</body></html>"))
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	if _, err := New(nil).Run(context.Background(), &coretool.Execution{
+		Args:   []string{"-u", server.URL, "-j"},
+		Dir:    t.TempDir(),
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if stdout.Len() == 0 || strings.Contains(stdout.String()+stderr.String(), "[spray] completed") {
+		t.Fatalf("stdout = %q, stderr = %q, want hits without a summary", stdout.String(), stderr.String())
+	}
+}

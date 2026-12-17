@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
+	"sync/atomic"
 
 	aop "github.com/chainreactors/cyber/aop"
 	toolpb "github.com/chainreactors/cyber/aop/tool"
@@ -99,6 +101,9 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	}
 	defer release()
 	var buf bytes.Buffer
+	var hits atomic.Int64
+	var scanned bool
+	var stats spraycore.RunnerStats
 	jsonOut := toolargs.BoolFlagEnabledWith(args, map[string]bool{"-j": true, "--json": true}, sprayValueFlags)
 	if c.engine != nil {
 		c.engine.InstallResourceProvider()
@@ -123,6 +128,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 			return nil
 		},
 		AfterPrepare: func(option *spraycore.Option) error {
+			scanned = true
 			if c.engine == nil {
 				return nil
 			}
@@ -139,6 +145,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 			return nil
 		},
 		OnResult: func(r *parsers.SprayResult) {
+			hits.Add(1)
 			c.EmitArtifactCtx(ctx, "spray", toolpb.ArtifactKindWeb, r.UrlString, r)
 			if debug {
 				// spray core prints results itself when not quiet
@@ -146,13 +153,36 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 			}
 			writeResult(execution.Stdout, r, jsonOut)
 		},
+		OnFinish: func(s spraycore.RunnerStats, _ error) {
+			stats = s
+		},
 	}
 	if err := spraycore.RunWithArgs(ctx, withDefaultScannerFlags(args), runOpts); err != nil {
 		fmt.Fprint(execution.Stdout, buf.String())
 		return nil, fmt.Errorf("spray: %w", err)
 	}
 	fmt.Fprint(execution.Stdout, buf.String())
+	if scanned && hits.Load() == 0 {
+		summary := execution.Stdout
+		if jsonOut {
+			summary = execution.Stderr
+		}
+		if summary != nil {
+			fmt.Fprint(summary, formatZeroHitSummary(stats))
+		}
+	}
 	return nil, nil
+}
+
+func formatZeroHitSummary(stats spraycore.RunnerStats) string {
+	line := fmt.Sprintf("[spray] completed: 0 hits, requests=%d, errors=%d", stats.Requests, stats.Errors)
+	if stats.InitFailures > 0 {
+		line += fmt.Sprintf(", init_failures=%d", stats.InitFailures)
+	}
+	if len(stats.ErrorSamples) > 0 {
+		line += " (samples: " + strings.Join(stats.ErrorSamples, "; ") + ")"
+	}
+	return line + "\n"
 }
 
 func writeResult(w io.Writer, result *parsers.SprayResult, jsonOutput bool) {

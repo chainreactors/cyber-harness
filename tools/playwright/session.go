@@ -470,8 +470,12 @@ func (c *Command) execOpen(ctx context.Context, args []string) (string, error) {
 
 	info, _ := navPage.Info()
 	title := ""
+	currentURL := o.url
 	if info != nil {
 		title = info.Title
+		if info.URL != "" {
+			currentURL = info.URL
+		}
 	}
 
 	recDisplay := "off"
@@ -479,7 +483,7 @@ func (c *Command) execOpen(ctx context.Context, args []string) (string, error) {
 		recDisplay = "on"
 	}
 	return fmt.Sprintf("Session: %s\nURL: %s\nTitle: %s\nOperation timeout: %s\nRecording: %s",
-		o.sessName, o.url, title, o.opTimeout, recDisplay), nil
+		o.sessName, currentURL, title, o.opTimeout, recDisplay), nil
 }
 
 func (c *Command) execClose(ctx context.Context, args []string) (string, error) {
