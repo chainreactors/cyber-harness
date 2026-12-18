@@ -734,8 +734,8 @@ func TestIntegration_GotoAndOpenReportLandedURL(t *testing.T) {
 	if out := execString(t, cmd, context.Background(), []string{"open", srv.URL + "/", "--session", "landed", "--timeout", "10"}); !strings.Contains(out, want) {
 		t.Fatalf("open output missing %q:\n%s", want, out)
 	}
-	if out := execString(t, cmd, context.Background(), []string{"text", "landed"}); !strings.Contains(out, want) {
-		t.Fatalf("text output missing %q (got selector instead of URL?):\n%s", want, out)
+	if out := execString(t, cmd, context.Background(), []string{"goto", "landed"}); !strings.Contains(out, want) {
+		t.Fatalf("goto <session> output missing %q (got selector instead of URL?):\n%s", want, out)
 	}
 	if out := execString(t, cmd, context.Background(), []string{"content", "landed", "main"}); !strings.Contains(out, want) {
 		t.Fatalf("content <selector> output missing %q:\n%s", want, out)
