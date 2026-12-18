@@ -172,8 +172,17 @@ func (c *Command) execSessionText(ctx context.Context, args []string, commandNam
 		if err != nil {
 			return "", fmt.Errorf("playwright %s: %w", commandName, err)
 		}
-		return formatTextOutput(selector, text), nil
+		return formatTextOutput(pageDisplayURL(page, selector), text), nil
 	})
+}
+
+func pageDisplayURL(page *rod.Page, fallback string) string {
+	if page != nil {
+		if info, err := page.Info(); err == nil && info != nil && info.URL != "" {
+			return info.URL
+		}
+	}
+	return fallback
 }
 
 // ---------------------------------------------------------------------------
@@ -200,7 +209,7 @@ func (c *Command) execSessionContent(ctx context.Context, args []string) (string
 			if err != nil {
 				return "", fmt.Errorf("playwright content: %w", err)
 			}
-			return formatHTMLOutput(selector, html), nil
+			return formatHTMLOutput(pageDisplayURL(page, selector), html), nil
 		}
 
 		html, err := page.HTML()

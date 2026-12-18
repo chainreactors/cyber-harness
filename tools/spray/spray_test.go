@@ -507,3 +507,96 @@ func TestRunWithHitsPrintsNoSummary(t *testing.T) {
 		t.Fatalf("stdout = %q, stderr = %q, want hits without a summary", stdout.String(), stderr.String())
 	}
 }
+
+func TestRunReportsZeroHitSummaryInBruteModeWhenOnlyIndexBaselineMatches(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html><head><title>Root</title></head><body>root</body></html>"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "dict.txt"), []byte("nonexistent-alpha\nnonexistent-beta\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if _, err := New(nil).Run(context.Background(), &coretool.Execution{
+		Args:   []string{"-u", server.URL, "-d", "dict.txt"},
+		Dir:    dir,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if !strings.Contains(stdout.String(), "[spray] completed: 0 hits, requests=") {
+		t.Fatalf("brute scan with only [index] baseline did not emit zero-hit summary:\nstdout=%q\nstderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+func TestRunTargetlessFailsFastWithoutWaitingForGlobalLock(t *testing.T) {
+	release, err := scanengine.AcquireSpray(t.Context())
+	if err != nil {
+		t.Fatalf("AcquireSpray: %v", err)
+	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	_, runErr := New(nil).Run(ctx, &coretool.Execution{
+		Args:   []string{"-j"},
+		Dir:    t.TempDir(),
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if runErr == nil || !strings.Contains(runErr.Error(), "no input targets specified") {
+		t.Fatalf("targetless spray err = %v, want immediate no-target error while lock held", runErr)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("unexpected stderr on targetless fast-fail: %q", stderr.String())
+	}
+}
+
+func TestRunEmitsWaitNoticeWhenQueuedBehindGlobalLock(t *testing.T) {
+	prevDelay := sprayWaitNoticeDelay
+	sprayWaitNoticeDelay = 20 * time.Millisecond
+	defer func() { sprayWaitNoticeDelay = prevDelay }()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	release, err := scanengine.AcquireSpray(t.Context())
+	if err != nil {
+		t.Fatalf("AcquireSpray: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		_, runErr := New(nil).Run(t.Context(), &coretool.Execution{
+			Args:   []string{"-u", server.URL, "-j"},
+			Dir:    t.TempDir(),
+			Stdout: &stdout,
+			Stderr: &stderr,
+		})
+		done <- runErr
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	release()
+
+	if runErr := <-done; runErr != nil {
+		t.Fatalf("Run() error = %v", runErr)
+	}
+	if !strings.Contains(stderr.String(), "waiting for another spray scan to finish") {
+		t.Fatalf("stderr = %q, want lock wait notice", stderr.String())
+	}
+}

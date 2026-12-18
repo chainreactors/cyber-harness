@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strings"
@@ -55,8 +56,8 @@ func (c *Command) QuickReference() string {
 	return `### zombie — weak credential checks on discovered services (authorized checks only)
   -i <ip> -s <service>          Check one service on an IP
   -I <file> / -c <cidr>         Target file, or a CIDR range
-  -u <user> / -U <file>         Usernames, or a username list file
-  -p <pwd> / -P <file>          Passwords, or a password list file
+  -u <user> / -U <file>         Single username (repeatable: -u a -u b; NOT comma-separated), or username list file
+  -p <pwd> / -P <file>          Single password (repeatable: -p p1 -p p2; NOT comma-separated), or password list file
   -a user::pass / -A <file>     Explicit credentials, or a credential list file
   -j <file> / -g <file>         Reuse gogo or JSON results as input (not output)
   --weakpass                    Apply the built-in common weak-password rule
@@ -83,6 +84,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		if mat.AllTargetsEmpty() && !hasExplicitZombieInput(args) {
 			return nil, nil
 		}
+		warnCommaSeparatedUsers(args, execution.Stderr)
 	}
 	args = ensureOutputDrain(args)
 	egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
@@ -141,6 +143,33 @@ func ensureOutputDrain(args []string) []string {
 
 func hasExplicitZombieInput(args []string) bool {
 	return toolargs.HasAnyFlag(args, zombieExplicitInputFlags, zombieValueFlags)
+}
+
+func warnCommaSeparatedUsers(args []string, stderr io.Writer) {
+	if stderr == nil || toolargs.HasAnyFlag(args, map[string]bool{"-d": true, "--dict": true}, zombieValueFlags) {
+		return
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return
+		}
+		var val string
+		var matched bool
+		if key, v, ok := strings.Cut(arg, "="); ok {
+			if key == "-u" || key == "--user" {
+				val, matched = v, true
+			}
+		} else if (arg == "-u" || arg == "--user") && i+1 < len(args) {
+			i++
+			val, matched = args[i], true
+		} else if zombieValueFlags[arg] && i+1 < len(args) {
+			i++
+		}
+		if matched && strings.Contains(val, ",") {
+			fmt.Fprintf(stderr, "[zombie] warning: -u value %q contains a comma; zombie treats each -u as a literal username (repeat -u or use -U <file> for multiple users)\n", val)
+		}
+	}
 }
 
 var (

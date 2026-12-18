@@ -22,11 +22,11 @@ Common usage:
 
 ```bash
 zombie -i 192.168.1.1:3306 -s mysql --concurrency 8
-zombie -i 192.168.1.1:22 -s ssh -u root -p admin123,123456,root --concurrency 8
+zombie -i 192.168.1.1:22 -s ssh -u root -p admin123 -p 123456 -p root --concurrency 8
 zombie -i 192.168.1.1:6379 -s redis --concurrency 8
 zombie -i 192.168.1.1:15672 -s rabbitmq --concurrency 8
 zombie -I targets.txt -s ssh --top 10 --concurrency 8
-zombie -i 192.168.1.1:8080 -s tomcat -u admin,tomcat -p admin,tomcat,s3cret --concurrency 8
+zombie -i 192.168.1.1:8080 -s tomcat -u admin -u tomcat -p admin -p tomcat -p s3cret --concurrency 8
 zombie -i 192.168.1.1:23 -s telnet -u admin -p admin --concurrency 8
 ```
 
@@ -34,8 +34,9 @@ Key flags:
 
 - `-i`: target ip:port (can repeat: `-i host1:3306 -i host2:3306`). Also accepts `ssh://user@host:22` URL format.
 - `-s`: service name — **required** when target has no scheme prefix. Services: ssh, mysql, redis, ftp, rdp, smb, tomcat, nacos, minio, rabbitmq, etc.
-- `-u`: username(s), comma-separated or repeated.
-- `-p`, `--pwd`: password(s), comma-separated or repeated. Prefer `-p`. Do not use `--password`; upstream zombie does not define it.
+- `-u`: single username — **NOT** comma-separated (repeat `-u user1 -u user2`, or pass a list file with `-U users.txt`).
+- `-p`, `--pwd`: single password — **NOT** comma-separated (repeat `-p pass1 -p pass2`, or pass a list file with `-P passwords.txt`). Prefer `-p`. Do not use `--password`; upstream zombie does not define it.
+- `-U`, `-P`: username and password list files (one entry per line).
 - `-I`: target file (uppercase I, one ip:port per line).
 - `--top N`: use top N common passwords from built-in dictionary.
 - `--concurrency N`: max concurrent connections per host. Use `--concurrency 8` by default, especially for Telnet/Comware-style devices.
@@ -50,12 +51,14 @@ Common mistakes:
 zombie -t 10.0.0.1 -p 3306 -s mysql    # -t is threads, not target
 zombie -l targets.txt -s ssh            # -l lists services, not reads file
 zombie -i 10.0.0.1:3306                 # missing -s mysql
+zombie -i 10.0.0.1:22 -s ssh -u root,admin -p 123456,admin  # -u/-p are NOT comma-split
 zombie -i 10.0.0.1:23 -s telnet --password admin  # use -p/--pwd for passwords
 zombie -i 10.0.0.1:23 -s telnet -p admin -c 8     # -c is CIDR, not concurrency
 
 # RIGHT:
 zombie -i 10.0.0.1:3306 -s mysql --concurrency 8
 zombie -I targets.txt -s ssh --concurrency 8
+zombie -i 10.0.0.1:22 -s ssh -u root -u admin -p 123456 -p admin --concurrency 8
 zombie -i 10.0.0.1:3306 -s mysql -t 50 --concurrency 8
 zombie -i 10.0.0.1:23 -s telnet -p admin --concurrency 8
 ```
