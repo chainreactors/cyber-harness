@@ -199,3 +199,31 @@ func TestZombieEmptyAuxiliaryStreamHelpValueBoundaryAndFDGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestWarnCommaSeparatedUsers(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		wantWarn bool
+	}{
+		{"comma in -u warns", []string{"-i", "10.0.0.1:22", "-s", "ssh", "-u", "root,admin"}, true},
+		{"comma in --user= warns", []string{"-i", "10.0.0.1:22", "-s", "ssh", "--user=root,admin"}, true},
+		{"single -u does not warn", []string{"-i", "10.0.0.1:22", "-s", "ssh", "-u", "root", "-u", "admin"}, false},
+		{"comma in -p does not warn", []string{"-i", "10.0.0.1:22", "-s", "ssh", "-u", "root", "-p", "a,b"}, false},
+		{"comma in -u with -d dict does not warn", []string{"-i", "10.0.0.1:22", "-s", "ssh", "-u", "a,b", "-d", "words.txt"}, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			warnCommaSeparatedUsers(tc.args, &stderr)
+			got := stderr.String()
+			if tc.wantWarn && !strings.Contains(got, "contains a comma") {
+				t.Fatalf("stderr = %q, want comma warning", got)
+			}
+			if !tc.wantWarn && got != "" {
+				t.Fatalf("stderr = %q, want no warning", got)
+			}
+		})
+	}
+}

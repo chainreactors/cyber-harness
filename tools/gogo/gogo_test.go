@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
@@ -404,4 +407,95 @@ func datFiles(t *testing.T, dir string) []string {
 		t.Fatal(err)
 	}
 	return matches
+}
+
+type signalWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	once    sync.Once
+	wroteCh chan struct{}
+}
+
+func (w *signalWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	if n > 0 {
+		w.once.Do(func() { close(w.wroteCh) })
+	}
+	return n, err
+}
+
+func TestRunStreamsOutputDuringExecution(t *testing.T) {
+	fastLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fastLn.Close()
+	go func() {
+		for {
+			conn, err := fastLn.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+			_ = conn.Close()
+		}
+	}()
+
+	slowLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slowLn.Close()
+
+	writer := &signalWriter{wroteCh: make(chan struct{})}
+	unblockSlow := make(chan struct{})
+	defer close(unblockSlow)
+	go func() {
+		for {
+			conn, err := slowLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				select {
+				case <-writer.wroteCh:
+				case <-unblockSlow:
+				case <-time.After(3 * time.Second):
+				}
+			}(conn)
+		}
+	}()
+
+	_, fastPort, _ := net.SplitHostPort(fastLn.Addr().String())
+	_, slowPort, _ := net.SplitHostPort(slowLn.Addr().String())
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, runErr := New(nil).Run(ctx, &coretool.Execution{
+			Args:   []string{"-i", "127.0.0.1", "-p", fastPort + "," + slowPort, "-t", "2", "-d", "4"},
+			Dir:    t.TempDir(),
+			Stdout: writer,
+			Stderr: writer,
+		})
+		done <- runErr
+	}()
+
+	select {
+	case <-writer.wroteCh:
+		// Output arrived on Stdout while the scan was still in flight.
+	case runErr := <-done:
+		t.Fatalf("Run finished before streaming output (err=%v, out=%q)", runErr, writer.buf.String())
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for streamed gogo output")
+	}
+
+	if runErr := <-done; runErr != nil {
+		t.Fatalf("Run() error = %v", runErr)
+	}
 }

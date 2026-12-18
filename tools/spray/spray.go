@@ -5,8 +5,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	aop "github.com/chainreactors/cyber/aop"
 	toolpb "github.com/chainreactors/cyber/aop/tool"
@@ -54,16 +57,22 @@ func (c *Command) Usage() string {
 func (c *Command) QuickReference() string {
 	return `### spray — web probing, fingerprints, common files, and crawl
   -u <url>       Target URL (required unless -l is used)
-  -l <file>      URL list file
+  -l <file>      URL list file (one URL per line)
+  -D             Brute-force paths using the built-in default dictionary
+  -d <file>      Custom dictionary file for path discovery (repeatable)
   --finger       Enable active fingerprint detection
+  --common       Enable common file probing
   --crawl        Enable web crawling
   --active       Enable active finger path probing
-  -d <file>      Dictionary file for path discovery
-  -j             JSON output
+  --filter <expr> Custom filter expression (e.g. 'current.Status == 404')
+  -j             JSON Lines output on stdout
+  -f <file>      Output filename (writes JSON Lines by default; name .jsonl and parse line-by-line)
+  -o <mode>      Console output mode (tree, full, or comma-separated fields — NOT a filename)
+  -t <n> / -T <s> Threads per pool (default 20) / request timeout in seconds (default 5)
   Examples:
-    spray -u http://target.example
     spray -u http://target.example --finger
-    spray -l urls.txt --finger --crawl`
+    spray -l urls.txt --finger --common -f results.jsonl
+    spray -u http://target.example -D -f paths.jsonl`
 }
 
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
@@ -95,7 +104,11 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	if mat.AllTargetsEmpty() && !hasExplicitSprayInput(args) {
 		return nil, nil
 	}
-	release, err := scanengine.AcquireSpray(ctx)
+	defaultConfig := toolargs.ResolvePath(".spray.yaml", workDir)
+	if !hasExplicitSprayInput(args) && !fileExists(defaultConfig) {
+		return nil, fmt.Errorf("spray: no input targets specified (use -u, -l, -i, --raw, or --resume)")
+	}
+	release, err := acquireSprayWithNotice(ctx, execution.Stderr)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +125,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	args = c.injectProxyURL(args, egress.ProxyURL)
 	runOpts := spraycore.RunOptions{
 		Output:        &buf,
-		DefaultConfig: toolargs.ResolvePath(".spray.yaml", workDir),
+		DefaultConfig: defaultConfig,
 		BeforePrepare: func(option *spraycore.Option) error {
 			if c.engine != nil {
 				c.engine.InstallResourceProvider()
@@ -145,7 +158,9 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 			return nil
 		},
 		OnResult: func(r *parsers.SprayResult) {
-			hits.Add(1)
+			if r != nil && r.Source != parsers.InitIndexSource && r.Source != parsers.InitRandomSource {
+				hits.Add(1)
+			}
 			c.EmitArtifactCtx(ctx, "spray", toolpb.ArtifactKindWeb, r.UrlString, r)
 			if debug {
 				// spray core prints results itself when not quiet
@@ -183,6 +198,40 @@ func formatZeroHitSummary(stats spraycore.RunnerStats) string {
 		line += " (samples: " + strings.Join(stats.ErrorSamples, "; ") + ")"
 	}
 	return line + "\n"
+}
+
+var sprayWaitNoticeDelay = 2 * time.Second
+
+func acquireSprayWithNotice(ctx context.Context, stderr io.Writer) (func(), error) {
+	if stderr == nil || sprayWaitNoticeDelay <= 0 {
+		return scanengine.AcquireSpray(ctx)
+	}
+	done := make(chan struct{})
+	var noticeWg sync.WaitGroup
+	noticeWg.Add(1)
+	go func() {
+		defer noticeWg.Done()
+		timer := time.NewTimer(sprayWaitNoticeDelay)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		case <-timer.C:
+			_, _ = io.WriteString(stderr, "[spray] waiting for another spray scan to finish...\n")
+		}
+	}()
+	release, err := scanengine.AcquireSpray(ctx)
+	close(done)
+	noticeWg.Wait()
+	return release, err
+}
+
+func fileExists(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 func writeResult(w io.Writer, result *parsers.SprayResult, jsonOutput bool) {

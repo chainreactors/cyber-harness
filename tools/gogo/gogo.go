@@ -1,9 +1,9 @@
 package gogo
 
 import (
-	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 
@@ -110,9 +110,12 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		c.Logger.Debugf("gogo debug enabled")
 	}
 
-	var buf syncBuffer
+	stdout := execution.Stdout
+	if stdout == nil {
+		stdout = io.Discard
+	}
 	opts := gogocore.RunOptions{
-		Output: &buf,
+		Output: &lockedWriter{w: stdout},
 		BeforeInit: func() error {
 			if c.engine != nil {
 				c.engine.InstallResourceProvider()
@@ -130,28 +133,20 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		},
 	}
 	if err := gogocore.RunWithArgs(ctx, args, opts); err != nil {
-		fmt.Fprint(execution.Stdout, buf.String())
 		return nil, err
 	}
-	fmt.Fprint(execution.Stdout, buf.String())
 	return nil, nil
 }
 
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
 }
 
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
+func (lw *lockedWriter) Write(p []byte) (int, error) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	return lw.w.Write(p)
 }
 
 func (c *Command) injectProxyURL(args []string, proxy string) []string {
