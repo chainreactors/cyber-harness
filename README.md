@@ -115,10 +115,11 @@ Run these commands from the repository root. Outputs go to `bin/`; Windows binar
 | `make agent` | `bin/agent` | Local Agent, files, terminal, Skills and local subagents | No |
 | `make all` | `bin/cyber-scan`, `bin/agent` and `bin/cyber-harness` | Scan node, minimal Agent and main Hub | Yes |
 
-For targets that require the frontend, install Node.js/npm (CI uses Node.js 22), then install dependencies once before building:
+For targets that require the frontend, install Node.js/npm (CI uses Node.js 22), then install dependencies once before building. The frontend type-checks the `web/frontend/cyber-ui` submodule sources, whose dependencies belong to a separate pnpm workspace; Corepack runs the pnpm version that workspace pins (Node.js 25+ no longer bundles Corepack, so install it with `npm install -g corepack`):
 
 ```sh
 npm --prefix web/frontend ci
+(cd web/frontend/cyber-ui && corepack pnpm install --frozen-lockfile)
 make
 make full
 ```

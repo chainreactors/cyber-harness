@@ -115,10 +115,11 @@ git submodule update --init --recursive
 | `make agent` | `bin/agent` | 本地 Agent、文件、终端、Skills 和本地子 Agent | 否 |
 | `make all` | `bin/cyber-scan`、`bin/agent` 与 `bin/cyber-harness` | 扫描节点、最小 Agent 与主程序 | 是 |
 
-需要前端的目标还需 Node.js/npm（CI 使用 Node.js 22）。首次构建前安装前端依赖：
+需要前端的目标还需 Node.js/npm（CI 使用 Node.js 22）。首次构建前安装前端依赖。前端会类型检查 `web/frontend/cyber-ui` 子模块的源码，其依赖属于独立的 pnpm workspace，由 Corepack 运行该 workspace 锁定的 pnpm 版本（Node.js 25 起不再自带 Corepack，需先 `npm install -g corepack`）：
 
 ```sh
 npm --prefix web/frontend ci
+(cd web/frontend/cyber-ui && corepack pnpm install --frozen-lockfile)
 make
 make full
 ```

@@ -2,9 +2,13 @@ package host
 
 import (
 	"context"
+	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -126,4 +130,28 @@ func readNodeMessage(t *testing.T, conn *websocket.Conn) proto.Message {
 		t.Fatal(err)
 	}
 	return message
+}
+
+func TestSPAFileServer(t *testing.T) {
+	serve := func(fsys fs.FS, target string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		SPAFileServer(fsys)(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+		return recorder
+	}
+	built := fstest.MapFS{
+		"index.html":    {Data: []byte("<!doctype html>app")},
+		"assets/app.js": {Data: []byte("console.log(1)")},
+	}
+	if got := serve(built, "/scans/42"); got.Code != http.StatusOK || got.Body.String() != "<!doctype html>app" || got.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("browser route = %d %q cache=%q, want index document", got.Code, got.Body.String(), got.Header().Get("Cache-Control"))
+	}
+	if got := serve(built, "/assets/app.js"); got.Code != http.StatusOK || !strings.Contains(got.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("asset = %d cache=%q, want immutable asset", got.Code, got.Header().Get("Cache-Control"))
+	}
+
+	// What `//go:embed all:static` holds when the frontend was never built.
+	unbuilt := fstest.MapFS{".gitkeep": {}}
+	if got := serve(unbuilt, "/"); got.Code != http.StatusServiceUnavailable || !strings.Contains(got.Body.String(), "web UI is not embedded") {
+		t.Fatalf("unbuilt UI = %d %q, want explicit not-embedded error", got.Code, got.Body.String())
+	}
 }
