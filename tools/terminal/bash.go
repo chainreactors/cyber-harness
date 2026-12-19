@@ -492,7 +492,7 @@ func (t *BashTool) start(ctx context.Context, command string, options Options) (
 	if bridgeErr != nil {
 		return nil, bridgeErr
 	}
-	env := mergeEnv(os.Environ(), t.runEnv(options.Env))
+	env := coretool.MergeEnv(os.Environ(), t.runEnv(options.Env))
 	shell := t.Shell()
 
 	if options.interactive && len(options.argv) > 0 && !t.isBridgeCommandForShell(options.argv[0], shell) && !isShellBuiltin(shell, options.argv[0]) {
@@ -576,13 +576,14 @@ func resolveBinaryInEnv(binary string, env []string, skipDir string) string {
 	if binary == "" || strings.ContainsAny(binary, `/\`) {
 		return binary
 	}
-	pathVal := lookupEnvValue(env, "PATH")
+	pathVal, _ := coretool.LookupEnv(env, "PATH")
 	if pathVal == "" {
 		return binary
 	}
 	exts := []string{""}
 	if runtime.GOOS == "windows" {
-		exts = windowsResolveExts(binary, lookupEnvValue(env, "PATHEXT"))
+		pathext, _ := coretool.LookupEnv(env, "PATHEXT")
+		exts = windowsResolveExts(binary, pathext)
 	}
 	for _, dir := range filepath.SplitList(pathVal) {
 		if dir == "" {

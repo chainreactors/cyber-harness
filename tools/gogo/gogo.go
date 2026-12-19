@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 
@@ -11,20 +12,28 @@ import (
 	toolpb "github.com/chainreactors/cyber/aop/tool"
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/resources"
 	"github.com/chainreactors/cyber/tools/toolargs"
 	gogocore "github.com/chainreactors/gogo/v2/core"
+	gogopkg "github.com/chainreactors/gogo/v2/pkg"
 	"github.com/chainreactors/sdk/gogo"
 	"github.com/chainreactors/utils/parsers"
 )
 
 type Command struct {
 	toolargs.Base
-	engine *gogo.Engine
+	engine    *gogo.Engine
+	resources func(string) []byte
 }
 
 func New(engine *gogo.Engine) *Command {
 	c := &Command{engine: engine}
 	c.InitLogger(nil)
+	return c
+}
+
+func (c *Command) WithResourceProvider(provider func(string) []byte) *Command {
+	c.resources = provider
 	return c
 }
 
@@ -78,18 +87,29 @@ func (c *Command) QuickReference() string {
 
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("gogo", &err)
+	if sess := coretool.LocalSessionFromContext(ctx); sess != nil && sess.Supports("gogo") {
+		egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
+		return nil, sess.RunLocal(ctx, coretool.LocalSpec{
+			Command:    "gogo",
+			Args:       execution.Args,
+			ProxyURL:   egress.ProxyURL,
+			Resource:   gogoResourceHandler(c.resources),
+			OnArtifact: c.LocalArtifactHandler(),
+		})
+	}
 	args := expandGogoStdinFlags(execution.Args)
 	args = toolargs.RewriteFlagValue(args, gogoFormatFlags, gogoValueFlags, "stdin", "-")
 	workDir := c.ExecutionDir(ctx, execution.Dir)
 	args = normalizeArgs(args, workDir)
 	if !toolargs.HasHelpFlag(args, gogoValueFlags) {
-		mat, matErr := toolargs.MaterializeStreamFlags(ctx, args, gogoStreamFlags, gogoValueFlags, execution.Stdin)
+		origArgs := args
+		rewritten, emptyTarget, cleanup, matErr := toolargs.MaterializeDashStdin(ctx, args, gogoDashFlags, gogoDashLineFlags, gogoDashTargetFlags, gogoValueFlags, execution.Stdin)
 		if matErr != nil {
 			return nil, fmt.Errorf("gogo: %w", matErr)
 		}
-		defer mat.Cleanup()
-		args = mat.Args
-		if err := toolargs.ValidateFileFlags(ctx, args, gogoNonStreamFileFlags, gogoValueFlags); err != nil {
+		defer cleanup()
+		args = rewritten
+		if err := toolargs.ValidateHostFileFlags(ctx, args, gogoHostCheckedFlags, gogoValueFlags, workDir); err != nil {
 			return nil, fmt.Errorf("gogo: %w", err)
 		}
 		var payloadErr error
@@ -97,7 +117,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		if payloadErr != nil {
 			return nil, fmt.Errorf("gogo: %w", payloadErr)
 		}
-		if mat.AllTargetsEmpty() && !hasExplicitGogoInput(args) {
+		if emptyTarget && !toolargs.HasNonDashFlag(origArgs, gogoExplicitInputFlags, gogoValueFlags) {
 			return nil, nil
 		}
 	}
@@ -137,6 +157,61 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	return nil, nil
 }
 
+// RunLocal executes gogo natively inside the shim OS subprocess using host-
+// authorized egress, on-demand host resources, and AOP artifact forwarding.
+func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
+	args := expandGogoStdinFlags(rt.Args)
+	args = toolargs.RewriteFlagValue(args, gogoFormatFlags, gogoValueFlags, "stdin", "-")
+	if !toolargs.HasHelpFlag(args, gogoValueFlags) {
+		origArgs := args
+		rewritten, emptyTarget, cleanup, err := toolargs.MaterializeDashStdin(ctx, args, gogoDashFlags, gogoDashLineFlags, gogoDashTargetFlags, gogoValueFlags, os.Stdin)
+		if err != nil {
+			return fmt.Errorf("gogo: %w", err)
+		}
+		defer cleanup()
+		args = rewritten
+		if emptyTarget && !toolargs.HasNonDashFlag(origArgs, gogoExplicitInputFlags, gogoValueFlags) {
+			return nil
+		}
+	}
+	if cwd, err := os.Getwd(); err == nil && cwd != "" && !toolargs.HasAnyFlag(args, gogoPathFlags, gogoValueFlags) {
+		args = toolargs.InsertBeforeDoubleDash(args, "--path", cwd)
+	}
+	args = injectGogoProxyURL(args, rt.ProxyURL)
+
+	gogopkg.SetResourceProvider(func(name string) []byte {
+		data, err := rt.Resource(ctx, name)
+		if err != nil {
+			return nil
+		}
+		return data
+	})
+	defer gogopkg.ResetResourceProvider()
+
+	opts := gogocore.RunOptions{
+		Output: os.Stdout,
+		OnResult: func(r *parsers.GOGOResult) {
+			toolargs.EmitLocalArtifact(rt, "gogo", toolpb.ArtifactKindService, r.GetTarget(), r)
+		},
+	}
+	return gogocore.RunWithArgs(ctx, args, opts)
+}
+
+func gogoResourceHandler(provider func(string) []byte) func(context.Context, string) ([]byte, error) {
+	return func(_ context.Context, name string) ([]byte, error) {
+		var data []byte
+		if provider != nil {
+			data = provider(name)
+		} else {
+			data = (*resources.Set)(nil).GogoConfig(name)
+		}
+		if len(data) == 0 {
+			return nil, coretool.ErrLocalResourceNotFound
+		}
+		return data, nil
+	}
+}
+
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -155,6 +230,10 @@ func (b *syncBuffer) String() string {
 }
 
 func (c *Command) injectProxyURL(args []string, proxy string) []string {
+	return injectGogoProxyURL(args, proxy)
+}
+
+func injectGogoProxyURL(args []string, proxy string) []string {
 	if proxy == "" {
 		return args
 	}
@@ -202,8 +281,10 @@ func resolveAndValidateGogoPayloadFlags(ctx context.Context, args []string, work
 			continue
 		}
 		if name, pathPart, ok := strings.Cut(val, "="); ok {
-			if err := toolargs.ValidateDevicePath(ctx, toolargs.ResolvePath(pathPart, workDir)); err != nil {
-				return nil, err
+			if toolargs.IsHostBridge(ctx) && pathPart != "-" {
+				if err := toolargs.ValidateNonStreamPath(ctx, toolargs.ResolvePath(pathPart, workDir)); err != nil {
+					return nil, err
+				}
 			}
 			resolved := toolargs.ResolveExistingPath(pathPart, workDir)
 			if resolved != pathPart {
@@ -219,8 +300,10 @@ func resolveAndValidateGogoPayloadFlags(ctx context.Context, args []string, work
 	return out, nil
 }
 
-func hasExplicitGogoInput(args []string) bool {
-	return toolargs.HasAnyFlag(args, gogoExplicitInputFlags, gogoValueFlags)
+// DebugFlagEnabled reports whether args enables gogo's --debug flag.
+func DebugFlagEnabled(args []string) bool {
+	expanded := toolargs.ExpandGoFlagsShortArgs(args, gogoBoolShortFlags, gogoValueFlags, nil)
+	return toolargs.BoolFlagEnabledWith(expanded, map[string]bool{"--debug": true}, gogoValueFlags)
 }
 
 var (
@@ -248,24 +331,40 @@ var gogoExplicitInputFlags = map[string]bool{
 	"--version": true,
 }
 
-var gogoStreamFlags = map[string]toolargs.StreamFlagSpec{
-	"-l":             {Mode: toolargs.StreamFlagLines, Target: true},
-	"--list":         {Mode: toolargs.StreamFlagLines, Target: true},
-	"-j":             {Mode: toolargs.StreamFlagBytes, Target: true},
-	"--json":         {Mode: toolargs.StreamFlagBytes, Target: true},
-	"-w":             {Mode: toolargs.StreamFlagBytes, Target: true},
-	"--workflow":     {Mode: toolargs.StreamFlagBytes, Target: true},
-	"-F":             {Mode: toolargs.StreamFlagBytes, Target: true},
-	"--format":       {Mode: toolargs.StreamFlagBytes, Target: true},
-	"--exclude-file": {Mode: toolargs.StreamFlagLines},
-	"--port-config":  {Mode: toolargs.StreamFlagBytes},
-	"--ef":           {Mode: toolargs.StreamFlagBytes},
-	"--ff":           {Mode: toolargs.StreamFlagBytes},
+var gogoDashFlags = map[string]bool{
+	"-l": true, "--list": true,
+	"-j": true, "--json": true,
+	"-w": true, "--workflow": true,
+	"-F": true, "--format": true,
+	"--exclude-file": true,
+	"--port-config":  true,
+	"--ef":           true,
+	"--ff":           true,
 }
 
-var gogoNonStreamFileFlags = map[string]bool{
+var gogoDashLineFlags = map[string]bool{
+	"-l": true, "--list": true,
+	"--exclude-file": true,
+}
+
+var gogoDashTargetFlags = map[string]bool{
+	"-l": true, "--list": true,
+	"-j": true, "--json": true,
+	"-w": true, "--workflow": true,
+	"-F": true, "--format": true,
+}
+
+var gogoHostCheckedFlags = map[string]bool{
 	"-f": true, "--file": true,
 	"--path": true,
+	"-l":     true, "--list": true,
+	"-j": true, "--json": true,
+	"-w": true, "--workflow": true,
+	"-F": true, "--format": true,
+	"--exclude-file": true,
+	"--port-config":  true,
+	"--ef":           true,
+	"--ff":           true,
 }
 
 var gogoFileFlags = map[string]bool{

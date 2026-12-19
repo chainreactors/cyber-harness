@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
 	coretool "github.com/chainreactors/cyber/core/tool"
@@ -27,26 +29,46 @@ func runCommand(ctx context.Context, execution *coretool.Execution) (any, error)
 	if execution == nil || len(execution.Args) < 2 {
 		return nil, fmt.Errorf("usage: okf <validate|test> <path> [--format text|json]")
 	}
+	if sess := coretool.LocalSessionFromContext(ctx); sess != nil && sess.Supports("okf") {
+		return nil, sess.RunLocal(ctx, coretool.LocalSpec{
+			Command: "okf",
+			Args:    execution.Args,
+		})
+	}
+	dir := toolargs.ExecutionDir(ctx, execution.Dir, "")
+	return executeOKF(ctx, execution.Args, dir, execution.Stdout)
+}
+
+// RunLocal executes okf natively inside the shim OS subprocess.
+func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
+	dir, _ := os.Getwd()
+	_, err := executeOKF(ctx, rt.Args, dir, os.Stdout)
+	return err
+}
+
+func executeOKF(ctx context.Context, args []string, dir string, stdout io.Writer) (any, error) {
+	if len(args) < 2 {
+		return nil, fmt.Errorf("usage: okf <validate|test> <path> [--format text|json]")
+	}
 	strict := false
-	switch execution.Args[0] {
+	switch args[0] {
 	case "validate":
 	case "test":
 		strict = true
 	default:
-		return nil, fmt.Errorf("unknown okf command %q", execution.Args[0])
+		return nil, fmt.Errorf("unknown okf command %q", args[0])
 	}
 	format := "text"
-	for i := 2; i < len(execution.Args); i++ {
-		if execution.Args[i] == "--format" && i+1 < len(execution.Args) {
-			format, i = execution.Args[i+1], i+1
-		} else if strings.HasPrefix(execution.Args[i], "--format=") {
-			format = strings.TrimPrefix(execution.Args[i], "--format=")
+	for i := 2; i < len(args); i++ {
+		if args[i] == "--format" && i+1 < len(args) {
+			format, i = args[i+1], i+1
+		} else if strings.HasPrefix(args[i], "--format=") {
+			format = strings.TrimPrefix(args[i], "--format=")
 		} else {
-			return nil, fmt.Errorf("unknown okf option %q", execution.Args[i])
+			return nil, fmt.Errorf("unknown okf option %q", args[i])
 		}
 	}
-	dir := toolargs.ExecutionDir(ctx, execution.Dir, "")
-	target := toolargs.ResolvePath(execution.Args[1], dir)
+	target := toolargs.ResolvePath(args[1], dir)
 	if err := toolargs.ValidateNonStreamPath(ctx, target); err != nil {
 		return nil, err
 	}
@@ -60,21 +82,21 @@ func runCommand(ctx context.Context, execution *coretool.Execution) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		fmt.Fprintln(execution.Stdout, string(encoded))
+		fmt.Fprintln(stdout, string(encoded))
 	case "text":
 		mode := "validate"
 		if strict {
 			mode = "test"
 		}
-		fmt.Fprintf(execution.Stdout, "OKF %s %s: %d issue(s)\n", report.Version, mode, len(report.Issues))
+		fmt.Fprintf(stdout, "OKF %s %s: %d issue(s)\n", report.Version, mode, len(report.Issues))
 		for _, issue := range report.Issues {
-			fmt.Fprintf(execution.Stdout, "%s %s [%s] %s\n", strings.ToUpper(string(issue.Level)), issue.Path, issue.Rule, issue.Message)
+			fmt.Fprintf(stdout, "%s %s [%s] %s\n", strings.ToUpper(string(issue.Level)), issue.Path, issue.Rule, issue.Message)
 		}
 	default:
 		return nil, fmt.Errorf("unsupported output format %q", format)
 	}
 	if !report.Valid() {
-		return report, fmt.Errorf("OKF %s failed", execution.Args[0])
+		return report, fmt.Errorf("OKF %s failed", args[0])
 	}
 	return report, nil
 }

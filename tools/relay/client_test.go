@@ -330,7 +330,7 @@ func TestRelayCommandStdinAndFDAllowlist(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
-	restrictedCtx := toolargs.WithAllowedFDs(t.Context(), nil)
+	restrictedCtx := toolargs.WithHostBridge(t.Context())
 	for _, args := range [][]string{
 		{"acquire-proxy", "--body", "@" + fdPath},
 		{"solve-captcha", "image_text", "--image", "@" + fdPath},

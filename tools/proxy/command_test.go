@@ -220,3 +220,52 @@ func TestSwitchMissingArg(t *testing.T) {
 		t.Fatal("expected error for switch without arg")
 	}
 }
+
+func TestPassthroughPreservesEnvCompleteAndDeduplicatesProxyEnv(t *testing.T) {
+	state := NewState("")
+	cmd := New(state)
+	resource := newHub(state, nil, t.TempDir(), false, nil)
+	if err := resource.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer resource.Close(context.Background())
+	cmd.SetHub(resource.Hub)
+
+	var gotComplete bool
+	var gotEnv []string
+	cmd.SetCommandExecutor(func(_ context.Context, _ []string, execution *coretool.Execution) (any, error) {
+		gotComplete = execution.EnvComplete
+		gotEnv = append([]string(nil), execution.Env...)
+		return nil, nil
+	})
+
+	var out bytes.Buffer
+	_, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:        []string{"socks5://127.0.0.1:9999", "echo", "hi"},
+		Env:         []string{"HTTP_PROXY=http://old:8080", "KEEP=1"},
+		EnvComplete: true,
+		Stdout:      &out,
+		Stderr:      &out,
+	})
+	if err != nil {
+		t.Fatalf("passthrough error = %v", err)
+	}
+	if !gotComplete {
+		t.Fatal("EnvComplete was not preserved across proxy passthrough")
+	}
+	httpCount := 0
+	for _, kv := range gotEnv {
+		if strings.HasPrefix(kv, "HTTP_PROXY=") {
+			httpCount++
+			if strings.Contains(kv, "http://old:8080") {
+				t.Fatalf("stale HTTP_PROXY survived merge: %q", kv)
+			}
+		}
+	}
+	if httpCount != 1 {
+		t.Fatalf("HTTP_PROXY count = %d, want 1 (env=%v)", httpCount, gotEnv)
+	}
+	if val, ok := coretool.LookupEnv(gotEnv, "KEEP"); !ok || val != "1" {
+		t.Fatalf("KEEP env lost: ok=%v val=%q", ok, val)
+	}
+}

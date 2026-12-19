@@ -429,7 +429,7 @@ func TestTrapIgnoreIntTimeoutCancelsBridgeCommandAndSendKeysRejectsFinished(t *t
 	// Even when the shell ignores SIGINT, session timeout cancels runCtx which
 	// cancels the bridge context directly.
 	started := time.Now()
-	_, err := bash.RunForeground(t.Context(), "trap '' INT; memory_wait", Options{Timeout: 300 * time.Millisecond})
+	_, err := bash.RunForeground(t.Context(), "trap '' INT; memory_wait", Options{Timeout: 800 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -797,25 +797,20 @@ func TestBridgeProcessSubstitutionAndLiteralFDArgs(t *testing.T) {
 	bash.SetCommandRegistry(reg)
 	defer bash.Close()
 
-	// 1. Direct process substitution <(cmd)
+	// 1. Host-mode commands do not forward extra FDs via SCM_RIGHTS; process
+	// substitution belongs to shim-local commands (tested in bridge_local_test.go).
 	info, out := runAdapterCommand(t, bash, t.Context(), "readlist <(memory_echo from-procsub)", bash.workDir)
-	if info.ExitStatus() != 0 || shellOutput(out) != "[from-procsub]" {
-		t.Fatalf("procsub: exit=%d out=%q", info.ExitStatus(), out)
+	if info.ExitStatus() == 0 {
+		t.Fatalf("host-mode readlist unexpectedly opened process substitution FD: out=%q", out)
 	}
 
-	// 2. Flag value and curl-style @ prefix process substitution
-	info, out = runAdapterCommand(t, bash, t.Context(), "readlist --file=<(memory_echo flag-val) @<(memory_echo at-val)", bash.workDir)
-	if info.ExitStatus() != 0 || shellOutput(out) != "[flag-val][at-val]" {
-		t.Fatalf("flag/@ procsub: exit=%d out=%q", info.ExitStatus(), out)
-	}
-
-	// 3. /dev/stdin is NOT rewritten via SCM_RIGHTS; target-list commands read from bridge stdin.
+	// 2. /dev/stdin routes to bridge stdin on host-mode commands.
 	info, out = runAdapterCommand(t, bash, t.Context(), "memory_echo from-dev-stdin | readlist /dev/stdin", bash.workDir)
 	if info.ExitStatus() != 0 || shellOutput(out) != "[from-dev-stdin]" {
 		t.Fatalf("/dev/stdin via bridge stdin: exit=%d out=%q", info.ExitStatus(), out)
 	}
 
-	// 4. LFI/SSRF payloads and literal /dev/stdin or /dev/fd/N strings must arrive verbatim without crashing.
+	// 3. LFI/SSRF payloads and literal /dev/stdin or /dev/fd/N strings must arrive verbatim without crashing.
 	payloadCmd := `memory_echo "http://target/read?file=/proc/self/fd/0" "http://target/?p=/dev/stdin" "/dev/stdin" "/dev/fd/1000" "file=/proc/self/fd/63"`
 	info, out = runAdapterCommand(t, bash, t.Context(), payloadCmd, bash.workDir)
 	wantPayloads := "http://target/read?file=/proc/self/fd/0 http://target/?p=/dev/stdin /dev/stdin /dev/fd/1000 file=/proc/self/fd/63"
@@ -823,33 +818,25 @@ func TestBridgeProcessSubstitutionAndLiteralFDArgs(t *testing.T) {
 		t.Fatalf("literal FD payloads altered or crashed: exit=%d out=%q want=%q", info.ExitStatus(), shellOutput(out), wantPayloads)
 	}
 
-	// 5. Unread process substitution must NOT block before invoking command.
+	// 4. Unread process substitution must NOT block before invoking command.
 	started := time.Now()
 	info, _ = runAdapterCommand(t, bash, t.Context(), "memory_echo <(sleep 10)", bash.workDir)
 	if info.ExitStatus() != 0 || time.Since(started) > 3*time.Second {
 		t.Fatalf("unread procsub blocked or failed: exit=%d elapsed=%s", info.ExitStatus(), time.Since(started))
 	}
 
-	// 6. Canceled read on /dev/stdin and <(sleep 30) must unblock promptly on macOS and Linux.
-	for _, tc := range []struct {
-		name string
-		cmd  string
-	}{
-		{name: "dev_stdin", cmd: "sleep 30 | readlist /dev/stdin"},
-		{name: "procsub", cmd: "readlist <(sleep 30)"},
-	} {
-		t.Run("cancel_"+tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-			defer cancel()
-			begin := time.Now()
-			if _, err := bash.RunForeground(ctx, tc.cmd, Options{Timeout: 5 * time.Second}); err != nil {
-				t.Fatal(err)
-			}
-			if elapsed := time.Since(begin); elapsed > 3*time.Second {
-				t.Fatalf("canceled %s took %s", tc.name, elapsed)
-			}
-		})
-	}
+	// 5. Canceled read on /dev/stdin must unblock promptly on macOS and Linux.
+	t.Run("cancel_dev_stdin", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		defer cancel()
+		begin := time.Now()
+		if _, err := bash.RunForeground(ctx, "sleep 30 | readlist /dev/stdin", Options{Timeout: 5 * time.Second}); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(begin); elapsed > 3*time.Second {
+			t.Fatalf("canceled dev_stdin took %s", elapsed)
+		}
+	})
 }
 
 func TestTimeoutKillsTrappedShellPromptlyWhileCtrlCStaysPolite(t *testing.T) {
@@ -1137,7 +1124,7 @@ func TestBridgeHostEnvClearsAmbientContextAndPreservesGORACE(t *testing.T) {
 	if !foundCtx {
 		t.Fatalf("bridgeHostEnv did not emit explicit empty %s=: %v", bridgeCtxEnv, env)
 	}
-	gorace := lookupEnvValue(env, "GORACE")
+	gorace, _ := coretool.LookupEnv(env, "GORACE")
 	if !strings.Contains(gorace, "halt_on_error=1") || !strings.Contains(gorace, "atexit_sleep_ms=0") {
 		t.Fatalf("bridgeHostEnv clobbered GORACE: %q", gorace)
 	}
@@ -1224,26 +1211,19 @@ func TestBridgeFDNamespaceIsolationOutputProcSubAndChildCtxStdinTimeout(t *testi
 		t.Fatalf("/dev/fd/0 via bridge: exit=%d out=%q", info.ExitStatus(), out)
 	}
 
-	// 2. Unforwarded host FD number must be rejected (no cross-process FD leak).
+	// 2. Host FD number must be rejected (no cross-process FD leak).
 	info, out = runAdapterCommand(t, bash, t.Context(), fmt.Sprintf("readlist /dev/fd/%d", hostRead.Fd()), bash.workDir)
 	if info.ExitStatus() == 0 || strings.Contains(out, "HOST_SECRET_FD_DATA") {
-		t.Fatalf("unforwarded host FD leaked across bridge: exit=%d out=%q", info.ExitStatus(), out)
+		t.Fatalf("host FD leaked across bridge: exit=%d out=%q", info.ExitStatus(), out)
 	}
 
-	// 3. curl --data-urlencode name@<(cmd) form transfers FD via SCM_RIGHTS.
-	info, out = runAdapterCommand(t, bash, t.Context(), "readlist payload@<(echo from-name-at)", bash.workDir)
-	if info.ExitStatus() != 0 || shellOutput(out) != "[from-name-at]" {
-		t.Fatalf("name@<(cmd) procsub: exit=%d out=%q", info.ExitStatus(), out)
+	// 3. Host-mode writeout must also reject /dev/fd/N (output procsub runs in shim-local mode).
+	info, out = runAdapterCommand(t, bash, t.Context(), fmt.Sprintf("writeout /dev/fd/%d", hostWrite.Fd()), bash.workDir)
+	if info.ExitStatus() == 0 {
+		t.Fatalf("host-mode writeout unexpectedly allowed host FD: out=%q", out)
 	}
 
-	// 4. Write-end process substitution >(cmd) works via toolargs.OpenOutput (no macOS EACCES).
-	outFile := filepath.Join(bash.workDir, "procsub_out.txt")
-	info, out = runAdapterCommand(t, bash, t.Context(), fmt.Sprintf("writeout >(cat > %q); sleep 0.1; cat %q", outFile, outFile), bash.workDir)
-	if info.ExitStatus() != 0 || shellOutput(out) != "written-via-output-procsub" {
-		t.Fatalf("output >(cmd) procsub: exit=%d out=%q", info.ExitStatus(), out)
-	}
-
-	// 5. Tool-scoped child ctx timeout unblocks bridgeStdinBuffer.ReadContext promptly.
+	// 4. Tool-scoped child ctx timeout unblocks bridgeStdinBuffer.ReadContext promptly.
 	// Use a FIFO fed by a background sleeper killed immediately after the command
 	// returns so bash itself does not wait 10s for an idle upstream pipeline stage.
 	started := time.Now()
@@ -1471,20 +1451,14 @@ func TestBridgeAttachedShortFlagProcSubEarlyExitAndSIGTERM(t *testing.T) {
 	bash.shell = ShellInfo{Kind: "bash", Binary: bashPath, POSIX: true}
 	defer bash.Close()
 
-	// 1. Attached short-flag process substitution (-l<(printf ...)) forwards FD cleanly.
-	info, out := runAdapterCommand(t, bash, t.Context(), `fdread -l<(printf 'attached-ok\n')`, bash.workDir)
-	if info.ExitStatus() != 0 || shellOutput(out) != "attached-ok" {
-		t.Fatalf("attached short-flag procsub = exit=%d out=%q", info.ExitStatus(), out)
-	}
-
-	// 2. Early-exiting consumer on process substitution (head -n 1 <(stream_pause))
+	// 1. Early-exiting consumer on process substitution (head -n 1 <(stream_pause))
 	// must NOT fail with exit 125 when upstream pauses >100ms before next write.
 	info2, out2 := runAdapterCommand(t, bash, t.Context(), `head -n 1 <(stream_pause)`, bash.workDir)
 	if info2.ExitStatus() != 0 || shellOutput(out2) != "first-line" {
 		t.Fatalf("early-exiting consumer procsub = exit=%d out=%q", info2.ExitStatus(), out2)
 	}
 
-	// 3. Cooperative SIGTERM returns 143 (not 130).
+	// 2. Cooperative SIGTERM returns 143 (not 130).
 	info3, out3 := runAdapterCommand(t, bash, t.Context(), `coop_term & pid=$!; sleep 0.2; kill -TERM "$pid"; wait "$pid"`, bash.workDir)
 	if info3.ExitStatus() != 143 {
 		t.Fatalf("cooperative SIGTERM = exit=%d out=%q, want exit 143", info3.ExitStatus(), out3)

@@ -262,6 +262,9 @@ func (c *Command) execOpen(ctx context.Context, args []string) (string, error) {
 			return "", fmt.Errorf("playwright open: save-har: %w", valErr)
 		}
 	}
+	if isStdoutOutputPath(o.saveStoragePath) && isStdoutOutputPath(o.saveHARPath) {
+		return "", fmt.Errorf("playwright open: cannot write both --save-storage and --save-har to stdout")
+	}
 
 	c.openMu.Lock()
 	defer c.openMu.Unlock()
@@ -495,29 +498,112 @@ func (c *Command) execClose(ctx context.Context, args []string) (string, error) 
 	// Parse optional --save-storage / --save-har overrides.
 	saveStor, saveHAR := "", ""
 	for i := 1; i < len(args); i++ {
-		switch args[i] {
+		arg := args[i]
+		if v, ok := strings.CutPrefix(arg, "--save-storage="); ok {
+			saveStor = v
+			continue
+		}
+		if v, ok := strings.CutPrefix(arg, "--save-har="); ok {
+			saveHAR = v
+			continue
+		}
+		switch arg {
 		case "--save-storage":
-			if i+1 < len(args) {
-				i++
-				saveStor = args[i]
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("playwright close: --save-storage requires a path")
 			}
+			i++
+			saveStor = args[i]
 		case "--save-har":
-			if i+1 < len(args) {
-				i++
-				saveHAR = args[i]
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("playwright close: --save-har requires a path")
 			}
+			i++
+			saveHAR = args[i]
 		}
 	}
 
 	c.sessionsMu.Lock()
 	sess, ok := c.sessions[name]
+	c.sessionsMu.Unlock()
 	if !ok {
-		c.sessionsMu.Unlock()
 		return "", fmt.Errorf("playwright close: session %q not found", name)
 	}
-	delete(c.sessions, name)
+
+	storPath := saveStor
+	if storPath == "" {
+		storPath = sess.saveStoragePath
+	}
+	harPath := saveHAR
+	if harPath == "" {
+		harPath = sess.saveHARPath
+	}
+
+	resolvedStor := ""
+	if storPath != "" {
+		resolvedStor = c.resolveExecPath(ctx, storPath)
+		if err := toolargs.ValidateOutputPath(ctx, resolvedStor); err != nil {
+			return "", fmt.Errorf("playwright close: save-storage: %w", err)
+		}
+	}
+	resolvedHAR := ""
+	if harPath != "" {
+		resolvedHAR = c.resolveExecPath(ctx, harPath)
+		if err := toolargs.ValidateOutputPath(ctx, resolvedHAR); err != nil {
+			return "", fmt.Errorf("playwright close: save-har: %w", err)
+		}
+	}
+	if isStdoutOutputPath(resolvedStor) && isStdoutOutputPath(resolvedHAR) {
+		return "", fmt.Errorf("playwright close: cannot write both --save-storage and --save-har to stdout")
+	}
+
+	var sb strings.Builder
+	if resolvedStor != "" && sess.Page != nil {
+		// Distinguish page-collection errors (crashed/closed page: warn and
+		// still close so we never strand a zombie session) from output write
+		// errors (preserve session so the user can retry another path).
+		data, collectErr := collectStorageState(sess.Page)
+		if collectErr != nil {
+			sb.WriteString(fmt.Sprintf("Warning: save-storage failed: %v\n", collectErr))
+		} else {
+			if err := writeFile(ctx, resolvedStor, data); err != nil {
+				return "", fmt.Errorf("playwright close: save-storage: %w", err)
+			}
+			sb.WriteString(fmt.Sprintf("Storage saved: %s\n", storPath))
+		}
+	}
+	if resolvedHAR != "" {
+		sess.networkMu.Lock()
+		var entries []netEntry
+		hasRecorder := sess.networkRecorder != nil
+		if hasRecorder {
+			entries = sess.networkRecorder.snapshot()
+		}
+		sess.networkMu.Unlock()
+		if hasRecorder {
+			if err := writeHAR(ctx, resolvedHAR, entries); err != nil {
+				return "", fmt.Errorf("playwright close: save-har: %w", err)
+			}
+			sb.WriteString(fmt.Sprintf("HAR saved: %s (%d entries)\n", harPath, len(entries)))
+		}
+	}
+
+	c.sessionsMu.Lock()
+	if cur, exists := c.sessions[name]; exists && cur == sess {
+		delete(c.sessions, name)
+	}
 	c.sessionsMu.Unlock()
-	return c.closeSession(ctx, sess, saveStor, saveHAR)
+
+	if sess.rec != nil && sess.rec.len() > 0 {
+		sb.WriteString(fmt.Sprintf("Warning: %d recorded actions not saved (use 'record --dump' or 'record --save' before closing)\n", sess.rec.len()))
+	}
+	sess.cleanup()
+	sb.WriteString(fmt.Sprintf("Session %q closed", sess.Name))
+	return sb.String(), nil
+}
+
+func isStdoutOutputPath(p string) bool {
+	return p == "-" || (p != "" && toolargs.IsStdoutPath(p))
 }
 
 func (c *Command) closeSession(ctx context.Context, sess *Session, saveStor, saveHAR string) (string, error) {
@@ -1040,11 +1126,11 @@ func loadStorageState(ctx context.Context, page *rod.Page, path string) error {
 	return nil
 }
 
-func saveStorageState(ctx context.Context, page *rod.Page, path string) error {
+func collectStorageState(page *rod.Page) ([]byte, error) {
 	// Collect cookies.
 	cookies, err := page.Cookies(nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cookieJSON := make([]json.RawMessage, 0, len(cookies))
 	for _, c := range cookies {
@@ -1068,7 +1154,11 @@ func saveStorageState(ctx context.Context, page *rod.Page, path string) error {
 			{Origin: origin, LocalStorage: lsItems},
 		},
 	}
-	data, err := json.MarshalIndent(state, "", "  ")
+	return json.MarshalIndent(state, "", "  ")
+}
+
+func saveStorageState(ctx context.Context, page *rod.Page, path string) error {
+	data, err := collectStorageState(page)
 	if err != nil {
 		return err
 	}

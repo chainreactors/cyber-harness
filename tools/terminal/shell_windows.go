@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/utils/proc"
 	"golang.org/x/sys/windows"
 )
@@ -118,11 +119,11 @@ func preparePOSIXShellEnv(shell ShellInfo, env []string) []string {
 	if shell.Binary == "" {
 		return env
 	}
-	env = mergeEnv(env, []string{"MSYS_NO_PATHCONV=1", "MSYS2_ARG_CONV_EXCL=*"})
+	env = coretool.MergeEnv(env, []string{"MSYS_NO_PATHCONV=1", "MSYS2_ARG_CONV_EXCL=*"})
 	// Place Win32 bash's usr\bin and bin dirs immediately after CYBER_CMD_BIN_DIR
 	// (so our shims stay #1, while Win32 bash/sh/find/sort/awk beat System32).
 	toolDirs := posixToolDirs(shell.Binary)
-	binDir := lookupEnvValue(env, bridgeBinDirEnv)
+	binDir, _ := coretool.LookupEnv(env, bridgeBinDirEnv)
 	sep := string(os.PathListSeparator)
 	isToolDir := func(p string) bool {
 		cp := filepath.Clean(p)

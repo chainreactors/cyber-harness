@@ -268,7 +268,7 @@ func TestGogoClusteredStdinFlagsWorkflowAndFDAllowlist(t *testing.T) {
 	}
 	defer r.Close()
 	defer w.Close()
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	for _, badArgs := range [][]string{
 		{"-i", "127.0.0.1", "-p", "1", "--ef", fmt.Sprintf("/dev/fd/%d", r.Fd())},
 		{"-i", "127.0.0.1", "-p", "1", "--ff", fmt.Sprintf("/dev/fd/%d", r.Fd())},
@@ -338,7 +338,7 @@ func TestGogoPayloadResolutionSymlinkFDAndExistingEF(t *testing.T) {
 	}
 
 	cmd := New(nil)
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	for _, badArgs := range [][]string{
 		{"-i", "127.0.0.1", "-p", "1", "--payload", "k=fd-link"},
 		{"-i", "127.0.0.1", "-p", "1", "--payload", "k=" + relFD},

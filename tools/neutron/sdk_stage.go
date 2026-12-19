@@ -167,6 +167,28 @@ func neutronExecuteTemplatesConcurrent(ctx context.Context, engine *sdkneutron.E
 }
 
 func selectNeutronTemplates(engine *sdkneutron.Engine, index *association.Index, opts options) ([]*templates.Template, bool) {
+	if engine == nil {
+		if len(opts.Templates) == 0 && !opts.RestrictToTemplates && len(opts.Fingers) == 0 && len(opts.Tags) == 0 &&
+			len(opts.ExcludeTags) == 0 && len(opts.Severities) == 0 && len(opts.ExcludeSeverities) == 0 &&
+			len(opts.IDs) == 0 && len(opts.ExcludeIDs) == 0 {
+			return nil, false
+		}
+		return nil, true
+	}
+	base := engine.Get()
+	if opts.RestrictToTemplates {
+		base = opts.Templates
+	} else if len(opts.Templates) > 0 {
+		base = append(append([]*templates.Template(nil), base...), opts.Templates...)
+	}
+	var allowedByFinger map[string]struct{}
+	if len(opts.Fingers) > 0 {
+		allowedByFinger = scanengine.FingerAllowedIDs(index, opts.Fingers, opts.MaxPerFinger)
+	}
+	return selectNeutronTemplatesFrom(base, allowedByFinger, opts)
+}
+
+func selectNeutronTemplatesFrom(base []*templates.Template, allowedByFinger map[string]struct{}, opts options) ([]*templates.Template, bool) {
 	hasFingerFilter := len(opts.Fingers) > 0
 	hasTagFilter := len(opts.Tags) > 0
 	hasExcludeTagFilter := len(opts.ExcludeTags) > 0
@@ -178,22 +200,7 @@ func selectNeutronTemplates(engine *sdkneutron.Engine, index *association.Index,
 	if !hasExplicitTemplates && !hasFingerFilter && !hasTagFilter && !hasExcludeTagFilter && !hasSeverityFilter && !hasExcludeSeverityFilter && !hasIDFilter && !hasExcludeIDFilter {
 		return nil, false
 	}
-	if engine == nil {
-		return nil, true
-	}
-
-	base := engine.Get()
-	if opts.RestrictToTemplates {
-		base = opts.Templates
-	} else if len(opts.Templates) > 0 {
-		base = append(append([]*templates.Template(nil), base...), opts.Templates...)
-	}
-
-	allowedByFinger := map[string]struct{}{}
 	allowedFingers := stringSet(opts.Fingers)
-	if hasFingerFilter {
-		allowedByFinger = scanengine.FingerAllowedIDs(index, opts.Fingers, opts.MaxPerFinger)
-	}
 
 	allowedTags := stringSet(opts.Tags)
 	excludedTags := stringSet(opts.ExcludeTags)

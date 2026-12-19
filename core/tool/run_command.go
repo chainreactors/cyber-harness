@@ -33,7 +33,7 @@ func RunCommand(ctx context.Context, registry CommandExecutor, argv []string, pa
 	}
 	env := append([]string{}, parent.Env...)
 	if !parent.EnvComplete {
-		env = mergeCommandEnvironment(os.Environ(), parent.Env)
+		env = MergeEnv(os.Environ(), parent.Env)
 	}
 	path, err := interp.LookPathDir(parent.Dir, expand.ListEnviron(env...), name)
 	if err != nil {
@@ -52,30 +52,43 @@ func RunCommand(ctx context.Context, registry CommandExecutor, argv []string, pa
 	return nil, nil
 }
 
-func mergeCommandEnvironment(base, overrides []string) []string {
-	if len(overrides) == 0 {
-		return base
-	}
-	values := make(map[string]string, len(overrides))
-	for _, item := range overrides {
-		if key, value, ok := strings.Cut(item, "="); ok {
-			values[environmentKey(key)] = value
-		}
-	}
-	out := make([]string, 0, len(base)+len(overrides))
-	for _, item := range base {
-		key, _, ok := strings.Cut(item, "=")
-		if _, replaced := values[environmentKey(key)]; ok && replaced {
-			continue
-		}
-		out = append(out, item)
-	}
-	return append(out, overrides...)
-}
-
-func environmentKey(key string) string {
+// EnvKey normalizes an environment variable name for the host OS.
+func EnvKey(key string) string {
 	if runtime.GOOS == "windows" {
 		return strings.ToUpper(key)
 	}
 	return key
+}
+
+// MergeEnv merges base and overrides while deduplicating keys (last value wins).
+func MergeEnv(base, overrides []string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	index := make(map[string]int, len(base)+len(overrides))
+	for _, list := range [][]string{base, overrides} {
+		for _, kv := range list {
+			k, _, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+			ek := EnvKey(k)
+			if i, exists := index[ek]; exists {
+				out[i] = kv
+				continue
+			}
+			index[ek] = len(out)
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// LookupEnv returns the last value for key in env, matching OS key casing rules.
+func LookupEnv(env []string, key string) (string, bool) {
+	target := EnvKey(key)
+	for i := len(env) - 1; i >= 0; i-- {
+		if k, v, ok := strings.Cut(env[i], "="); ok && EnvKey(k) == target {
+			return v, true
+		}
+	}
+	return "", false
 }

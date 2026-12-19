@@ -100,7 +100,7 @@ func TestDirectScannerAIUsesProfileRuntime(t *testing.T) {
 		return p, nil
 	}
 	option := &cfg.Option{LLMOptions: cfg.LLMOptions{AI: true}}
-	err := runDirectScannerMode(t.Context(), newProfile, option, []string{"gogo", "-i", "127.0.0.1"}, telemetry.NopLogger(), taskcli.NewOutput(&cfg.Option{}, nil, nil))
+	err := runDirectScannerMode(t.Context(), newProfile, option, []string{"gogo", "-i", "127.0.0.1"}, nil, telemetry.NopLogger(), taskcli.NewOutput(&cfg.Option{}, nil, nil))
 	if !errors.Is(err, runtimeErr) {
 		t.Fatalf("RunDirectScannerMode() error = %v, want Profile.Runtime error", err)
 	}
@@ -158,6 +158,39 @@ func TestDirectScannerJSONOutputUsesCommandSpecificFlags(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			if got := isDirectScannerJSONOutput(test.args); got != test.want {
 				t.Fatalf("isDirectScannerJSONOutput(%v) = %v, want %v", test.args, got, test.want)
+			}
+		})
+	}
+}
+
+func TestDirectScannerDebugFlagDetection(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "katana single-dash debug", args: []string{"katana", "-u", "http://127.0.0.1", "-debug"}, want: true},
+		{name: "katana single-dash debug disabled", args: []string{"katana", "-u", "http://127.0.0.1", "-debug=false"}, want: false},
+		{name: "katana double-dash debug", args: []string{"katana", "-u", "http://127.0.0.1", "--debug"}, want: true},
+		{name: "katana debug as header value", args: []string{"katana", "-u", "http://127.0.0.1", "-H", "--debug"}, want: false},
+		{name: "katana debug as rl value", args: []string{"katana", "-u", "http://127.0.0.1", "-rl", "-debug"}, want: false},
+		{name: "katana debug after terminator", args: []string{"katana", "-u", "http://127.0.0.1", "--", "-debug"}, want: false},
+		{name: "spray double-dash debug", args: []string{"spray", "-u", "http://127.0.0.1", "--debug"}, want: true},
+		{name: "spray debug as header value", args: []string{"spray", "-H", "--debug", "-u", "http://127.0.0.1"}, want: false},
+		{name: "spray debug as clustered short header value", args: []string{"spray", "-jH", "--debug", "-u", "http://127.0.0.1"}, want: false},
+		{name: "spray header value followed by debug", args: []string{"spray", "-H", "X-Test: 1", "--debug", "-u", "http://127.0.0.1"}, want: true},
+		{name: "spray single-dash debug not matched", args: []string{"spray", "-u", "http://127.0.0.1", "-debug"}, want: false},
+		{name: "gogo debug as target value", args: []string{"gogo", "-i", "--debug"}, want: false},
+		{name: "zombie debug as password value", args: []string{"zombie", "-p", "--debug", "-i", "127.0.0.1"}, want: false},
+		{name: "neutron debug as target value", args: []string{"neutron", "-u", "--debug"}, want: false},
+		{name: "proton debug as expression value", args: []string{"proton", "-e", "--debug"}, want: false},
+		{name: "scan debug as list value", args: []string{"scan", "-l", "--debug"}, want: false},
+		{name: "curl unsupported debug", args: []string{"curl", "--debug", "http://127.0.0.1"}, want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := directScannerDebugEnabled(nil, test.args); got != test.want {
+				t.Fatalf("directScannerDebugEnabled(%v) = %v, want %v", test.args, got, test.want)
 			}
 		})
 	}

@@ -345,7 +345,7 @@ func TestSprayFDAllowlistAndHelpValueBoundary(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	for _, badArgs := range [][]string{
 		{"-u", "http://127.0.0.1:1", "-d", fmt.Sprintf("/dev/fd/%d", r.Fd())},
 		{"-u", "http://127.0.0.1:1", "-f", "/dev/stdout"},

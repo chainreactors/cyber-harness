@@ -171,7 +171,7 @@ func TestDiscoveredCLIMapsSchemaFlagsWithoutChangingValues(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 	beforeFD := calls.Load()
-	_, err = command.Run(toolargs.WithAllowedFDs(t.Context(), nil), &coretool.Execution{
+	_, err = command.Run(toolargs.WithHostBridge(t.Context()), &coretool.Execution{
 		Args:   []string{"decompile", "--file", fmt.Sprintf("/dev/fd/%d", r.Fd())},
 		Dir:    t.TempDir(),
 		Stdout: &out,

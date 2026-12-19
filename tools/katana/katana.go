@@ -141,25 +141,59 @@ Examples:
 
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("katana", &err)
+	if sess := coretool.LocalSessionFromContext(ctx); sess != nil && sess.Supports("katana") {
+		egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
+		return nil, sess.RunLocal(ctx, coretool.LocalSpec{
+			Command:    "katana",
+			Args:       execution.Args,
+			ProxyURL:   egress.ProxyURL,
+			CAPath:     egress.CAPath,
+			OnArtifact: c.LocalArtifactHandler(),
+		})
+	}
 	workDir := c.ExecutionDir(ctx, execution.Dir)
-	options, usedStreamList, err := parseKatanaFlags(ctx, execution.Args, workDir, execution.Stdin)
+	egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
+	return nil, runKatana(ctx, execution.Args, workDir, egress.ProxyURL, execution.Stdin, execution.Stdout, execution.Stderr, c.Logger, func(target string, r *katanaoutput.Result) {
+		c.EmitArtifactCtx(ctx, "katana", toolpb.ArtifactKindWeb, target, r)
+	})
+}
+
+// RunLocal executes katana natively inside the shim OS subprocess with isolated
+// process globals, native CWD, and host-authorized egress + artifact forwarding.
+func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
+	workDir, _ := os.Getwd()
+	return runKatana(ctx, rt.Args, workDir, rt.ProxyURL, os.Stdin, os.Stdout, os.Stderr, telemetry.NopLogger(), func(target string, r *katanaoutput.Result) {
+		toolargs.EmitLocalArtifact(rt, "katana", toolpb.ArtifactKindWeb, target, r)
+	})
+}
+
+func runKatana(
+	ctx context.Context,
+	args []string,
+	workDir, defaultProxy string,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+	logger telemetry.Logger,
+	onArtifact func(target string, r *katanaoutput.Result),
+) error {
+	options, usedStreamList, err := parseKatanaFlags(ctx, args, workDir, stdin)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprint(execution.Stdout, c.Usage()+"\n")
-			return nil, nil
+			fmt.Fprint(stdout, Usage()+"\n")
+			return nil
 		}
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("katana: %w", ctx.Err())
+			return fmt.Errorf("katana: %w", ctx.Err())
 		}
-		return nil, fmt.Errorf("katana: %w", err)
+		return fmt.Errorf("katana: %w", err)
 	}
-	if options.Debug {
-		restoreDebug := telemetry.ActivateDebug(c.Logger)
+	if options.Debug && logger != nil {
+		restoreDebug := telemetry.ActivateDebug(logger)
 		defer restoreDebug()
-		c.Logger.Debugf("katana debug enabled")
+		logger.Debugf("katana debug enabled")
 	}
 	if usedStreamList && len(options.URLs) == 0 {
-		return nil, nil
+		return nil
 	}
 
 	// Force agent-friendly defaults.
@@ -169,16 +203,15 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 
 	// Inject the call-scoped Runner route only when the caller did not provide
 	// an explicit -proxy option.
-	egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
 	if options.Proxy == "" {
-		options.Proxy = egress.ProxyURL
+		options.Proxy = defaultProxy
 	}
 	if err := configureBrowserOptionsWith(options, browserutil.Discover, os.Geteuid() == 0); err != nil {
-		return nil, fmt.Errorf("katana: %w", err)
+		return fmt.Errorf("katana: %w", err)
 	}
 
 	if err := validateOptions(options); err != nil {
-		return nil, fmt.Errorf("katana: %w", err)
+		return fmt.Errorf("katana: %w", err)
 	}
 
 	// Context timeout.
@@ -199,15 +232,15 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 
 	options.OnResult = func(r katanaoutput.Result) {
 		collector.collect(&r)
-		if r.Request != nil && r.Request.URL != "" {
-			c.EmitArtifactCtx(ctx, "katana", toolpb.ArtifactKindWeb, r.Request.URL, &r)
+		if onArtifact != nil && r.Request != nil && r.Request.URL != "" {
+			onArtifact(r.Request.URL, &r)
 		}
 	}
 
 	// Use instance-owned output and logging for embedded crawling.
 	crawlerOptions, err := katanatypes.NewCrawlerOptionsWithOutput(options, collector, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
-		return nil, fmt.Errorf("katana: init: %w", err)
+		return fmt.Errorf("katana: init: %w", err)
 	}
 	// Output ownership is transferred during construction.
 	defer crawlerOptions.Close()
@@ -224,7 +257,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		crawler, err = standard.New(crawlerOptions)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("katana: create crawler: %w", err)
+		return fmt.Errorf("katana: create crawler: %w", err)
 	}
 	defer crawler.Close()
 
@@ -237,33 +270,33 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		u = addSchemeIfNotExists(u)
 		if crawlErr := crawler.Crawl(u); crawlErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, fmt.Errorf("katana: %w", ctxErr)
+				return fmt.Errorf("katana: %w", ctxErr)
 			}
 			failed = append(failed, fmt.Errorf("crawl %s: %w", u, crawlErr))
 		}
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, fmt.Errorf("katana: %w", ctxErr)
+		return fmt.Errorf("katana: %w", ctxErr)
 	}
 
 	// Write collected results. An input that failed is reported after the
 	// results it did produce, so a partly readable crawl still yields them.
 	lines := collector.lines()
 	for _, line := range lines {
-		fmt.Fprint(execution.Stdout, string(line)+"\n")
+		fmt.Fprint(stdout, string(line)+"\n")
 	}
 	if options.OutputFile != "" && options.OutputFile != "-" && !toolargs.IsStdoutPath(options.OutputFile) {
-		if err := writeKatanaOutputFile(ctx, options.OutputFile, lines, execution.Stdout, execution.Stderr); err != nil {
-			return nil, fmt.Errorf("katana: %w", err)
+		if err := writeKatanaOutputFile(ctx, options.OutputFile, lines, stdout, stderr); err != nil {
+			return fmt.Errorf("katana: %w", err)
 		}
 	}
-	if total := collector.errors.Total(); total > 0 && execution.Stderr != nil {
-		fmt.Fprintf(execution.Stderr, "[katana] %d request errors (samples: %s)\n", total, strings.Join(collector.errors.Items(), "; "))
+	if total := collector.errors.Total(); total > 0 && stderr != nil {
+		fmt.Fprintf(stderr, "[katana] %d request errors (samples: %s)\n", total, strings.Join(collector.errors.Items(), "; "))
 	}
 	if len(failed) > 0 {
-		return nil, fmt.Errorf("katana: %w", errors.Join(failed...))
+		return fmt.Errorf("katana: %w", errors.Join(failed...))
 	}
-	return nil, nil
+	return nil
 }
 
 func writeKatanaOutputFile(ctx context.Context, path string, lines [][]byte, stdout, stderr io.Writer) error {
@@ -354,10 +387,46 @@ type katanaRawFileSlices struct {
 // projectdiscovery/goflags's os.Args[1:] fallback on empty args, global
 // unsynchronized optionMap mutations, config-file side effects, and swallowed
 // help/parse errors.
+// DebugFlagEnabled reports whether args enables katana's -debug or --debug flag.
+func DebugFlagEnabled(args []string) bool {
+	return toolargs.BoolFlagEnabledWith(args, map[string]bool{"-debug": true, "--debug": true}, katanaValueFlags())
+}
+
+var katanaValueFlags = sync.OnceValue(func() map[string]bool {
+	options := &katanatypes.Options{}
+	raw := &katanaRawFileSlices{}
+	kf := registerKatanaFlags(options, raw)
+	out := make(map[string]bool)
+	kf.fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			return
+		}
+		out["-"+f.Name] = true
+		out["--"+f.Name] = true
+	})
+	return out
+})
+
 func parseKatanaFlags(ctx context.Context, args []string, workDir string, stdin io.Reader) (*katanatypes.Options, bool, error) {
 	options := &katanatypes.Options{}
 	raw := &katanaRawFileSlices{}
+	kf := registerKatanaFlags(options, raw)
 
+	if err := kf.fs.Parse(args); err != nil {
+		return nil, false, err
+	}
+	if kf.fs.NArg() > 0 {
+		return nil, false, fmt.Errorf("unexpected positional arguments: %s", strings.Join(kf.fs.Args(), " "))
+	}
+
+	usedStreamList, err := resolveKatanaOptions(ctx, options, raw, workDir, stdin)
+	if err != nil {
+		return nil, usedStreamList, err
+	}
+	return options, usedStreamList, nil
+}
+
+func registerKatanaFlags(options *katanatypes.Options, raw *katanaRawFileSlices) *katanaFlagSet {
 	kf := newKatanaFlagSet()
 
 	// Input
@@ -462,19 +531,7 @@ func parseKatanaFlags(ctx context.Context, args []string, workDir string, stdin 
 	kf.boolVar(&options.Silent, "silent", "", false, "display output only")
 	kf.boolVar(&options.Verbose, "verbose", "v", false, "display verbose output")
 	kf.boolVar(&options.Debug, "debug", "", false, "display debug output")
-
-	if err := kf.fs.Parse(args); err != nil {
-		return nil, false, err
-	}
-	if kf.fs.NArg() > 0 {
-		return nil, false, fmt.Errorf("unexpected positional arguments: %s", strings.Join(kf.fs.Args(), " "))
-	}
-
-	usedStreamList, err := resolveKatanaOptions(ctx, options, raw, workDir, stdin)
-	if err != nil {
-		return nil, usedStreamList, err
-	}
-	return options, usedStreamList, nil
+	return kf
 }
 
 func resolveKatanaOptions(ctx context.Context, options *katanatypes.Options, raw *katanaRawFileSlices, workDir string, stdin io.Reader) (bool, error) {

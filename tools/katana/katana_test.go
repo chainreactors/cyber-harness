@@ -507,7 +507,7 @@ func TestKatanaBareStreamListHelpFDGuardAndConcurrentParse(t *testing.T) {
 	}
 	defer r.Close()
 	defer w.Close()
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	for _, badArgs := range [][]string{
 		{"-list", fmt.Sprintf("/dev/fd/%d", r.Fd())},
 		{"-u", srv.URL, "-H", fmt.Sprintf("/dev/fd/%d", r.Fd())},
@@ -597,7 +597,7 @@ func TestKatanaPositionalArgsSymlinkFDGuardAndOutputFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	for _, badArgs := range [][]string{
 		{"-u", "fd-link"},
 		{"-u", relFD},

@@ -378,7 +378,7 @@ http:
 	defer r.Close()
 	defer w.Close()
 
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	engine := newTestNeutronEngine(t, testTemplate("dummy", "info", "test"))
 	cmd := New(engine, nil)
 	for _, args := range [][]string{
@@ -478,7 +478,7 @@ func TestNeutronInputFlagPositionalArgsCachedStdinAndSymlinkOutput(t *testing.T)
 	if err := os.Symlink(fmt.Sprintf("/dev/fd/%d", w.Fd()), fdLink); err != nil {
 		t.Fatal(err)
 	}
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	out.Reset()
 	if _, err := cmd.Run(guarded, &coretool.Execution{
 		Args:   []string{"-i", srv.URL, "-id", "body-match", "-o", "out-fd-link"},

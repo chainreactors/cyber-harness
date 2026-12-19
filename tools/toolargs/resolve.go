@@ -61,7 +61,7 @@ func resolveRelativeFlags(args []string, fileFlags, valueFlags map[string]bool, 
 // Returns value unchanged if workDir is empty, value is empty, absolute,
 // a URL, a stream/stdin path, or starts with "-".
 func ResolvePath(value, workDir string) string {
-	if workDir == "" || value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") || IsStreamListPath(value) || strings.Contains(value, "://") {
+	if workDir == "" || value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") || classifyLexicalStreamPath(value, true) != streamPathRegular || strings.Contains(value, "://") {
 		return value
 	}
 	return filepath.Join(workDir, value)
@@ -72,7 +72,7 @@ func ResolvePath(value, workDir string) string {
 // returned unchanged so literal values (URLs, built-in presets, headers,
 // base64 payloads) are preserved.
 func ResolveExistingPath(value, workDir string) string {
-	if workDir == "" || value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") || IsStreamListPath(value) || strings.Contains(value, "://") {
+	if workDir == "" || value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") || classifyLexicalStreamPath(value, true) != streamPathRegular || strings.Contains(value, "://") {
 		return value
 	}
 	candidate := filepath.Join(workDir, value)

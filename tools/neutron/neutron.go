@@ -24,6 +24,7 @@ import (
 	"github.com/chainreactors/sdk/pkg/association"
 	sdktypes "github.com/chainreactors/sdk/pkg/types"
 	goflags "github.com/jessevdk/go-flags"
+	"gopkg.in/yaml.v3"
 )
 
 type Command struct {
@@ -123,14 +124,117 @@ func (c *Command) QuickReference() string {
 
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("neutron", &err)
+	if sess := coretool.LocalSessionFromContext(ctx); sess != nil && sess.Supports("neutron") {
+		egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
+		return nil, sess.RunLocal(ctx, coretool.LocalSpec{
+			Command:    "neutron",
+			Args:       execution.Args,
+			ProxyURL:   egress.ProxyURL,
+			Resource:   c.localResourceHandler(),
+			OnArtifact: c.LocalArtifactHandler(),
+		})
+	}
 	workDir := c.ExecutionDir(ctx, execution.Dir)
-	args := toolargs.NormalizeFlags(execution.Args, neutronKnownFlags, neutronFlagAliases, neutronValueFlags)
+	proxyURL := coretool.ResolveExecutionEgress(execution, c.Proxy).ProxyURL
+	return runNeutron(ctx, execution.Args, workDir, proxyURL, execution.Stdin, execution.Stdout, execution.Stderr, c.Logger, c.engine, c.index, nil, func(target string, record *sdktypes.TemplateResult) {
+		c.EmitArtifactCtx(ctx, "neutron", toolpb.ArtifactKindVuln, target, record)
+	})
+}
+
+type neutronSelectReq struct {
+	Fingers           []string `json:"fingers,omitempty"`
+	Tags              []string `json:"tags,omitempty"`
+	ExcludeTags       []string `json:"exclude_tags,omitempty"`
+	Severities        []string `json:"severities,omitempty"`
+	ExcludeSeverities []string `json:"exclude_severities,omitempty"`
+	IDs               []string `json:"ids,omitempty"`
+	ExcludeIDs        []string `json:"exclude_ids,omitempty"`
+	MaxPerFinger      int      `json:"max_per_finger,omitempty"`
+	TemplateList      bool     `json:"template_list,omitempty"`
+}
+
+type neutronFingerIDsReq struct {
+	Fingers      []string `json:"fingers,omitempty"`
+	MaxPerFinger int      `json:"max_per_finger,omitempty"`
+}
+
+func (c *Command) localResourceHandler() func(context.Context, string) ([]byte, error) {
+	return func(_ context.Context, name string) ([]byte, error) {
+		if raw, ok := strings.CutPrefix(name, "select:"); ok {
+			if c.engine == nil {
+				return nil, fmt.Errorf("neutron: engine is not available")
+			}
+			var req neutronSelectReq
+			if err := json.Unmarshal([]byte(raw), &req); err != nil {
+				return nil, err
+			}
+			opts := options{
+				Fingers:           req.Fingers,
+				Tags:              req.Tags,
+				ExcludeTags:       req.ExcludeTags,
+				Severities:        req.Severities,
+				ExcludeSeverities: req.ExcludeSeverities,
+				IDs:               req.IDs,
+				ExcludeIDs:        req.ExcludeIDs,
+				MaxPerFinger:      req.MaxPerFinger,
+				TemplateList:      req.TemplateList,
+			}
+			selected, filtered := selectNeutronTemplates(c.engine, c.index, opts)
+			if !filtered && len(selected) == 0 {
+				selected = nonNilSortedTemplates(c.engine.Get())
+			}
+			if len(selected) == 0 {
+				return []byte("[]"), nil
+			}
+			return yaml.Marshal(selected)
+		}
+		if raw, ok := strings.CutPrefix(name, "finger_ids:"); ok {
+			var req neutronFingerIDsReq
+			if err := json.Unmarshal([]byte(raw), &req); err != nil {
+				return nil, err
+			}
+			idSet := scanengine.FingerAllowedIDs(c.index, req.Fingers, req.MaxPerFinger)
+			ids := make([]string, 0, len(idSet))
+			for id := range idSet {
+				ids = append(ids, id)
+			}
+			return json.Marshal(ids)
+		}
+		return nil, coretool.ErrLocalResourceNotFound
+	}
+}
+
+// RunLocal executes neutron natively inside the shim OS subprocess. Built-in
+// templates are selected on the host control plane and compiled locally with
+// the invocation's exact egress proxy URL.
+func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
+	workDir, _ := os.Getwd()
+	_, err := runNeutron(ctx, rt.Args, workDir, rt.ProxyURL, os.Stdin, os.Stdout, os.Stderr, telemetry.NopLogger(), nil, nil, rt, func(target string, record *sdktypes.TemplateResult) {
+		toolargs.EmitLocalArtifact(rt, "neutron", toolpb.ArtifactKindVuln, target, record)
+	})
+	return err
+}
+
+func runNeutron(
+	ctx context.Context,
+	rawArgs []string,
+	workDir, proxyURL string,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+	logger telemetry.Logger,
+	hostEngine *sdkneutron.Engine,
+	hostIndex *association.Index,
+	localRT *coretool.LocalRuntime,
+	onArtifact func(target string, record *sdktypes.TemplateResult),
+) (any, error) {
+	args := toolargs.NormalizeFlags(rawArgs, neutronKnownFlags, neutronFlagAliases, neutronValueFlags)
 	var flags neutronFlags
 	parser := toolargs.NewGoFlagsParser("neutron", &flags)
 	remaining, err := parser.ParseArgs(args)
 	if err != nil {
 		if flagsErr, ok := err.(*goflags.Error); ok && flagsErr.Type == goflags.ErrHelp {
-			fmt.Fprint(execution.Stdout, c.Usage()+"\n")
+			var opt neutronFlags
+			fmt.Fprint(stdout, toolargs.GoFlagsHelp("neutron", &opt)+"\n")
 			return nil, nil
 		}
 		return nil, fmt.Errorf("neutron: %w", err)
@@ -138,10 +242,10 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	if len(remaining) > 0 {
 		return nil, fmt.Errorf("neutron: unexpected positional arguments: %s", strings.Join(remaining, " "))
 	}
-	if flags.Debug {
-		restoreDebug := telemetry.ActivateDebug(c.Logger)
+	if flags.Debug && logger != nil {
+		restoreDebug := telemetry.ActivateDebug(logger)
 		defer restoreDebug()
-		c.Logger.Debugf("neutron debug enabled")
+		logger.Debugf("neutron debug enabled")
 	}
 	if flags.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -158,7 +262,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		return nil, fmt.Errorf("neutron output: %w", err)
 	}
 
-	stdin := toolargs.CacheStdin(execution.Stdin)
+	stdin = toolargs.CacheStdin(stdin)
 	targets, err := readNeutronTargets(ctx, flags.Inputs, flags.Input, flags.ListFile, stdin)
 	if err != nil {
 		return nil, err
@@ -169,7 +273,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		}
 		return nil, fmt.Errorf("neutron: no input targets")
 	}
-	if c.engine == nil {
+	if hostEngine == nil && localRT == nil {
 		return nil, fmt.Errorf("neutron: engine is not available")
 	}
 	if flags.Concurrency <= 0 {
@@ -179,11 +283,6 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		return nil, fmt.Errorf("neutron: --rate-limit cannot be negative")
 	}
 
-	// The Runner injects a call-scoped Hub URL into Execution.Env. Resolve it
-	// before loading -t templates: the SDK binds each request transport at
-	// compile time, so a zero-proxy loader would let an explicit template dial
-	// the target directly even though the command itself has a proxy configured.
-	proxyURL := coretool.ResolveExecutionEgress(execution, c.Proxy).ProxyURL
 	loadedTemplates, err := loadNeutronTemplatePaths(ctx, flags.Templates, stdin, proxyURL)
 	if err != nil {
 		return nil, err
@@ -209,28 +308,62 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		return nil, err
 	}
 
-	selected, filtered := selectNeutronTemplates(c.engine, c.index, opts)
-	if filtered && len(selected) == 0 {
-		return nil, fmt.Errorf("neutron: no templates selected")
+	var selected []*templates.Template
+	var execEngine *sdkneutron.Engine
+	var closeExecEngine func()
+
+	if localRT != nil {
+		selected, err = selectLocalNeutronTemplates(ctx, localRT, opts)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var filtered bool
+		selected, filtered = selectNeutronTemplates(hostEngine, hostIndex, opts)
+		if filtered && len(selected) == 0 {
+			return nil, fmt.Errorf("neutron: no templates selected")
+		}
+		if len(selected) == 0 {
+			selected = nonNilSortedTemplates(hostEngine.Get())
+		}
+		if len(selected) == 0 {
+			return nil, fmt.Errorf("neutron: no templates available")
+		}
+		execEngine = hostEngine
 	}
-	if len(selected) == 0 {
-		selected = nonNilSortedTemplates(c.engine.Get())
-	}
-	if len(selected) == 0 {
-		return nil, fmt.Errorf("neutron: no templates available")
-	}
-	opts.Templates = selected
-	opts.RestrictToTemplates = true
 
 	if flags.TemplateList {
-		result, wErr := c.writeOrReturn(ctx, flags.OutputFile, renderTemplateList(selected, flags.JSON || flags.JSONL), execution.Stdout, execution.Stderr)
+		result, wErr := writeOrReturnNeutron(ctx, flags.OutputFile, renderTemplateList(selected, flags.JSON || flags.JSONL), stdout, stderr)
 		if result != "" {
-			fmt.Fprint(execution.Stdout, result)
+			fmt.Fprint(stdout, result)
 		}
 		return nil, wErr
 	}
 
-	c.Logger.Infof("neutron action=testing targets=%d templates=%d concurrency=%d rate_limit=%d", len(targets), len(selected), flags.Concurrency, flags.RateLimit)
+	if execEngine == nil {
+		cfg := sdkneutron.NewConfig().WithProxy(proxyURL).WithTemplates(selected)
+		eng, err := sdkneutron.NewEngine(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("neutron: initialize engine: %w", err)
+		}
+		execEngine = eng
+		closeExecEngine = func() { _ = eng.Close() }
+		selected = nonNilSortedTemplates(eng.Get())
+		if len(selected) == 0 {
+			closeExecEngine()
+			return nil, fmt.Errorf("neutron: no templates available")
+		}
+	}
+	if closeExecEngine != nil {
+		defer closeExecEngine()
+	}
+
+	opts.Templates = selected
+	opts.RestrictToTemplates = true
+
+	if logger != nil {
+		logger.Infof("neutron action=testing targets=%d templates=%d concurrency=%d rate_limit=%d", len(targets), len(selected), flags.Concurrency, flags.RateLimit)
+	}
 	summary := neutronSummary{Targets: len(targets), Templates: len(selected)}
 	var sb strings.Builder
 	jsonOutput := flags.JSON || flags.JSONL
@@ -241,7 +374,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	for _, target := range targets {
 		targetOpts := opts
 		targetOpts.Target = target
-		resultCh, err := neutronExecuteStream(ctx, c.engine, c.index, targetOpts)
+		resultCh, err := neutronExecuteStream(ctx, execEngine, hostIndex, targetOpts)
 		if errors.Is(err, scanengine.ErrNoNeutronTemplates) {
 			return nil, fmt.Errorf("neutron: no templates selected")
 		}
@@ -261,12 +394,14 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 			results = append(results, record)
 			if record.Matched {
 				summary.Matched++
-				c.EmitArtifactCtx(ctx, "neutron", toolpb.ArtifactKindVuln, target, record)
+				if onArtifact != nil {
+					onArtifact(target, record)
+				}
 			}
 			if shouldPrintNeutronResult(record, flags) {
 				line := formatNeutronResult(record, jsonOutput)
 				sb.WriteString(line)
-				fmt.Fprint(execution.Stdout, line)
+				fmt.Fprint(stdout, line)
 			}
 		}
 		if ctx.Err() != nil {
@@ -283,13 +418,70 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		line += "\n"
 		if !jsonOutput {
 			sb.WriteString(line)
-			fmt.Fprint(execution.Stdout, line)
-		} else if execution.Stderr != nil {
-			fmt.Fprint(execution.Stderr, line)
+			fmt.Fprint(stdout, line)
+		} else if stderr != nil {
+			fmt.Fprint(stderr, line)
 		}
 	}
-	_, wErr := c.writeOrReturn(ctx, flags.OutputFile, sb.String(), execution.Stdout, execution.Stderr)
+	_, wErr := writeOrReturnNeutron(ctx, flags.OutputFile, sb.String(), stdout, stderr)
 	return results, wErr
+}
+
+func selectLocalNeutronTemplates(ctx context.Context, rt *coretool.LocalRuntime, opts options) ([]*templates.Template, error) {
+	if opts.RestrictToTemplates {
+		var allowedByFinger map[string]struct{}
+		if len(opts.Fingers) > 0 {
+			reqBytes, err := json.Marshal(neutronFingerIDsReq{Fingers: opts.Fingers, MaxPerFinger: opts.MaxPerFinger})
+			if err != nil {
+				return nil, err
+			}
+			if raw, err := rt.Resource(ctx, "finger_ids:"+string(reqBytes)); err == nil && len(raw) > 0 {
+				var ids []string
+				if json.Unmarshal(raw, &ids) == nil {
+					allowedByFinger = make(map[string]struct{}, len(ids))
+					for _, id := range ids {
+						allowedByFinger[id] = struct{}{}
+					}
+				}
+			}
+		}
+		selected, filtered := selectNeutronTemplatesFrom(opts.Templates, allowedByFinger, opts)
+		if filtered && len(selected) == 0 {
+			return nil, fmt.Errorf("neutron: no templates selected")
+		}
+		if len(selected) == 0 {
+			return nil, fmt.Errorf("neutron: no templates available")
+		}
+		return selected, nil
+	}
+
+	reqBytes, err := json.Marshal(neutronSelectReq{
+		Fingers:           opts.Fingers,
+		Tags:              opts.Tags,
+		ExcludeTags:       opts.ExcludeTags,
+		Severities:        opts.Severities,
+		ExcludeSeverities: opts.ExcludeSeverities,
+		IDs:               opts.IDs,
+		ExcludeIDs:        opts.ExcludeIDs,
+		MaxPerFinger:      opts.MaxPerFinger,
+		TemplateList:      opts.TemplateList,
+	})
+	if err != nil {
+		return nil, err
+	}
+	raw, err := rt.Resource(ctx, "select:"+string(reqBytes))
+	if err != nil {
+		return nil, err
+	}
+	var selected []*templates.Template
+	if err := yaml.Unmarshal(raw, &selected); err != nil {
+		return nil, fmt.Errorf("neutron: decode host templates: %w", err)
+	}
+	selected = nonNilSortedTemplates(selected)
+	if len(selected) == 0 {
+		return nil, fmt.Errorf("neutron: no templates selected")
+	}
+	return selected, nil
 }
 
 var neutronKnownFlags = map[string]struct{}{
@@ -310,7 +502,7 @@ var neutronFlagAliases = map[string]string{
 	"-tl":    "-template-list",
 }
 
-func (c *Command) writeOrReturn(ctx context.Context, path, content string, stdout, stderr io.Writer) (string, error) {
+func writeOrReturnNeutron(ctx context.Context, path, content string, stdout, stderr io.Writer) (string, error) {
 	if path == "" || path == "-" || toolargs.IsStdoutPath(path) {
 		return content, nil
 	}
@@ -492,6 +684,12 @@ func cleanTemplateTags(tmpl *templates.Template) []string {
 		}
 	}
 	return tags
+}
+
+// DebugFlagEnabled reports whether args enables neutron's --debug flag.
+func DebugFlagEnabled(args []string) bool {
+	normalized := toolargs.NormalizeFlags(args, neutronKnownFlags, neutronFlagAliases, neutronValueFlags)
+	return toolargs.BoolFlagEnabledWith(normalized, map[string]bool{"--debug": true}, neutronValueFlags)
 }
 
 var neutronValueFlags = toolargs.GoFlagsValueFlags(&neutronFlags{})

@@ -1116,7 +1116,7 @@ func TestCurlMaxTimeBoundsStalledStdinAndDashOutputRouting(t *testing.T) {
 
 	// 3. -s -c /dev/fd/99 under bridge allowlist must fail instead of silently succeeding.
 	if runtime.GOOS != "windows" {
-		guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+		guarded := toolargs.WithHostBridge(t.Context())
 		_, err := New().Run(guarded, &coretool.Execution{
 			Args:   []string{"-s", "-c", "/dev/fd/99", srv.URL},
 			Dir:    workDir,
@@ -1160,7 +1160,7 @@ func TestCurlMaxTimeBoundsStalledStdinAndDashOutputRouting(t *testing.T) {
 				}
 				defer pr.Close()
 				defer pw.Close()
-				allowed := toolargs.WithAllowedFDs(t.Context(), []int{int(pw.Fd())})
+				allowed := t.Context()
 				started := time.Now()
 				_, err = New().Run(allowed, &coretool.Execution{
 					Args:   []string{"-m", "0.08", flag, fmt.Sprintf("/dev/fd/%d", pw.Fd()), bigSrv.URL},

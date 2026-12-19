@@ -154,7 +154,7 @@ JEV 拒绝、超时、参数缺失、能力不支持或证据不足时交回主 
 
 Tool Registry 提供模型可见的结构化工具，Command Registry 提供命令行能力；`bash` 是 Tool，扫描器与 `proxy` 等可作为 Command。两者有独立贡献点和执行契约，共用注册表的撤销与排空机制。
 
-`BashTool` 启动即建立持久化的 `CommandBridge`（本机回环 TCP + 磁盘复用的软/硬链接目录），并将链接目录前置注入 `PATH`：除 `tmux new-session` 拉起单个交互式外部程序直连真实 PTY 外，所有内置命令、管道、重定向、复合脚本与外部命令均统一通过 `procbus.Manager`（`tmux`）托管的原生 OS Shell 执行（Unix 为 `bash`/`sh`，Windows 自动对接 Win32 `bash` → `pwsh` → `cmd` → `powershell`，超时或取消直接终止整棵进程树），子进程及 `tmux`/Web PTY 会话中的命令调用通过链接与 `init()` 拦截自动回流当前宿主 `CommandRegistry`。工具入口本身不创建容器或文件系统沙箱。
+`BashTool` 启动即建立持久化的 `CommandBridge`（Unix 域套接字或本机回环 TCP + 磁盘复用的软/硬链接目录），并将链接目录前置注入 `PATH`：除 `tmux new-session` 拉起单个交互式外部程序直连真实 PTY 外，所有内置命令、管道、重定向、复合脚本与外部命令均统一通过 `procbus.Manager`（`tmux`）托管的原生 OS Shell 执行（Unix 为 `bash`/`sh`，Windows 自动对接 Win32 `bash` → `pwsh` → `cmd` → `powershell`，超时或取消直接终止整棵进程树）。子进程及 `tmux`/Web PTY 会话中的命令调用通过 shim 入口（`main()` 中的 `terminal.HandleShim`，或在未注册本地执行器的嵌入宿主中回退至 `init()`）接入宿主控制面，完成 `CommandRegistry` 准入、guardrail/审批、出口代理租约解析与操作关联；随后无状态 CLI 工具（`gogo`/`spray`/`zombie`/`katana`/`neutron`/`proton`/`curl`/`okf`）直接在 shim 子进程本地执行以获得 OS 原生 FD/管道/进程替换/工作目录与进程级全局隔离（按需经控制面拉取宿主只读资源并回传 AOP Artifact/Loot），而有状态宿主服务（`playwright`/`proxy`/`mcp`/`relay`/`passive`/`cyberhub`/`scan`）留在宿主进程内执行并通过桥接流式转发标准输入输出。工具入口本身不创建容器或文件系统沙箱。
 
 工作注册表统一跟踪 PTY 进程、pipe 进程、进程内函数和外部子系统工作，共享状态、输出与停止接口。只有 OS 进程拥有真实 PID 和进程退出码，解释器保存逻辑状态；消费者还需检查终态与错误。后台任务将取消范围交给 Manager，完成后通过 Inbox 通知；关闭按 interrupt、terminate、kill 逐级推进并排空资源。
 

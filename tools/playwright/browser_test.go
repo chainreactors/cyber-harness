@@ -285,7 +285,7 @@ func TestPlaywrightExecutionDirAndFDAllowlist(t *testing.T) {
 		t.Fatalf("os.Symlink: %v", err)
 	}
 
-	guarded := toolargs.WithAllowedFDs(context.Background(), nil)
+	guarded := toolargs.WithHostBridge(context.Background())
 
 	// Unforwarded FDs and symlinks to them must be rejected across all file paths.
 	cases := [][]string{
@@ -310,6 +310,38 @@ func TestPlaywrightExecutionDirAndFDAllowlist(t *testing.T) {
 		if runErr == nil || !strings.Contains(runErr.Error(), "not forwarded") {
 			t.Fatalf("playwright %v err = %v, want unforwarded FD rejection", argv, runErr)
 		}
+	}
+
+	// Dual-stdout conflict on open and close must be rejected cleanly.
+	if _, err := cmd.Run(guarded, &coretool.Execution{
+		Args:   []string{"open", "https://example.com", "--save-storage", "-", "--save-har", "-"},
+		Dir:    execDir,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err == nil || !strings.Contains(err.Error(), "stdout") {
+		t.Fatalf("open dual stdout err = %v, want stdout conflict", err)
+	}
+	// Close write failure preserves the session instead of dropping it.
+	badDir := filepath.Join(execDir, "not-a-dir")
+	if err := os.WriteFile(badDir, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd.sessionsMu.Lock()
+	cmd.sessions["s_keep"] = &Session{Name: "s_keep", networkRecorder: &networkRecorder{}}
+	cmd.sessionsMu.Unlock()
+	if _, err := cmd.Run(guarded, &coretool.Execution{
+		Args:   []string{"close", "s_keep", "--save-har", filepath.Join(badDir, "out.har")},
+		Dir:    execDir,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err == nil {
+		t.Fatal("close with unwritable HAR path succeeded unexpectedly")
+	}
+	cmd.sessionsMu.Lock()
+	_, stillPresent := cmd.sessions["s_keep"]
+	cmd.sessionsMu.Unlock()
+	if !stillPresent {
+		t.Fatal("session was deleted despite save-har write failure")
 	}
 }
 

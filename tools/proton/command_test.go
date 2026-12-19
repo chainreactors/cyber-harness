@@ -741,7 +741,7 @@ func TestProtonExplicitStreamInputsMultiGroupAndFDGuard(t *testing.T) {
 		_ = pw.Close()
 	}()
 	out.Reset()
-	allowedCtx := toolargs.WithAllowedFDs(t.Context(), []int{int(pr.Fd())})
+	allowedCtx := t.Context()
 	if _, err := command.Run(allowedCtx, &coretool.Execution{
 		Args:   []string{"-i", fmt.Sprintf("/dev/fd/%d", pr.Fd()), "-j"},
 		Dir:    dir,
@@ -764,7 +764,7 @@ func TestProtonExplicitStreamInputsMultiGroupAndFDGuard(t *testing.T) {
 	defer stallR.Close()
 	defer stallW.Close()
 	started := time.Now()
-	stallCtx := toolargs.WithAllowedFDs(t.Context(), []int{int(stallR.Fd())})
+	stallCtx := t.Context()
 	_, err = command.Run(stallCtx, &coretool.Execution{
 		Args:   []string{"-i", fmt.Sprintf("/dev/fd/%d", stallR.Fd()), "--timeout", "1"},
 		Dir:    dir,
@@ -779,7 +779,7 @@ func TestProtonExplicitStreamInputsMultiGroupAndFDGuard(t *testing.T) {
 	}
 
 	// 4. Unforwarded /dev/fd/N is rejected on -i, -t, and -o under restricted allowlist.
-	restrictedCtx := toolargs.WithAllowedFDs(t.Context(), nil)
+	restrictedCtx := toolargs.WithHostBridge(t.Context())
 	fdPath := fmt.Sprintf("/dev/fd/%d", stallR.Fd())
 	for _, args := range [][]string{
 		{"-i", fdPath},
@@ -838,7 +838,7 @@ func TestProtonExplicitStreamInputsMultiGroupAndFDGuard(t *testing.T) {
 	}
 	_ = epR.Close() // close read end so writing returns EPIPE
 	defer epW.Close()
-	epCtx := toolargs.WithAllowedFDs(t.Context(), []int{int(epW.Fd())})
+	epCtx := t.Context()
 	if _, err := command.Run(epCtx, &coretool.Execution{
 		Args:   []string{"-i", "-", "-j", "-o", fmt.Sprintf("/dev/fd/%d", epW.Fd())},
 		Dir:    dir,

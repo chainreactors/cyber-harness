@@ -149,8 +149,9 @@ func (c *Command) execPassthrough(ctx context.Context, proxyURL string, cmdArgs 
 	}()
 	child := &coretool.Execution{
 		ID: execution.ID, Dir: execution.Dir,
-		Env:   append(append([]string(nil), execution.Env...), coretool.EgressEnvironment(route, ca)...),
-		Stdin: execution.Stdin, Stdout: execution.Stdout, Stderr: execution.Stderr,
+		Env:         coretool.MergeEnv(execution.Env, coretool.EgressEnvironment(route, ca)),
+		EnvComplete: execution.EnvComplete,
+		Stdin:       execution.Stdin, Stdout: execution.Stdout, Stderr: execution.Stderr,
 		Route: coretool.Egress{ProxyURL: route, CAPath: ca},
 		OnBackground: func(session *coretool.Execution) {
 			background = true

@@ -181,7 +181,7 @@ func TestZombieEmptyAuxiliaryStreamHelpValueBoundaryAndFDGuard(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
-	restrictedCtx := toolargs.WithAllowedFDs(t.Context(), nil)
+	restrictedCtx := toolargs.WithHostBridge(t.Context())
 	for _, args := range [][]string{
 		{"-i", "127.0.0.1:22", "-s", "ssh", "-d", fdPath},
 		{"-i", "127.0.0.1:22", "-s", "ssh", "-f", fdPath},

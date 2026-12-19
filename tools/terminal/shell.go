@@ -81,7 +81,7 @@ func withLogicalPWD(env []string, workDir string) []string {
 		return env
 	}
 	if absDir, err := filepath.Abs(workDir); err == nil {
-		return mergeEnv(env, []string{"PWD=" + absDir})
+		return coretool.MergeEnv(env, []string{"PWD=" + absDir})
 	}
 	return env
 }

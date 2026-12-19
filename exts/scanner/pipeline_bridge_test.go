@@ -14,8 +14,25 @@ import (
 	"time"
 
 	"github.com/chainreactors/cyber/core/extension"
+	coretool "github.com/chainreactors/cyber/core/tool"
+	curltools "github.com/chainreactors/cyber/tools/curl"
+	gotools "github.com/chainreactors/cyber/tools/gogo"
+	neutrontools "github.com/chainreactors/cyber/tools/neutron"
+	spraytools "github.com/chainreactors/cyber/tools/spray"
 	terminaltool "github.com/chainreactors/cyber/tools/terminal"
+	zombietools "github.com/chainreactors/cyber/tools/zombie"
 )
+
+func TestMain(m *testing.M) {
+	terminaltool.HandleShim(map[string]coretool.LocalRunner{
+		"curl":    curltools.RunLocal,
+		"gogo":    gotools.RunLocal,
+		"neutron": neutrontools.RunLocal,
+		"spray":   spraytools.RunLocal,
+		"zombie":  zombietools.RunLocal,
+	})
+	os.Exit(m.Run())
+}
 
 func TestRealGogoSprayCurlPipelines(t *testing.T) {
 	// Ensure local httptest loopback targets are never routed through ambient host proxy env.
@@ -187,6 +204,23 @@ func TestRealGogoSprayCurlPipelines(t *testing.T) {
 					}
 					t.Logf("[%s] gogo -> spray -> curl (3-tool chain): elapsed=%v", sh.Kind, elapsed.Round(time.Millisecond))
 				})
+
+				// 4. Native process substitution <(cmd) directly into gogo/spray/curl in shim subprocess
+				if sh.Kind == "bash" && runtime.GOOS != "windows" {
+					t.Run("native_procsub_gogo_spray_curl", func(t *testing.T) {
+						script := fmt.Sprintf(`set -o pipefail; spray -l <(gogo -i 127.0.0.1 -p %s -o jl | %s | sort -u) -j`, portList, extractURLs)
+						code, out, elapsed := runShell(t, script)
+						if code != 0 {
+							t.Fatalf("procsub spray <(gogo ...) exit=%d out:\n%s", code, out)
+						}
+						for _, tgt := range targets {
+							if !strings.Contains(out, tgt.title) {
+								t.Fatalf("procsub spray missing title %q:\n%s", tgt.title, out)
+							}
+						}
+						t.Logf("[bash] spray -l <(gogo ...): elapsed=%v", elapsed.Round(time.Millisecond))
+					})
+				}
 
 			case "pwsh":
 				// 1. Native PowerShell JSON object pipeline: gogo | ConvertFrom-Json | spray -l - -j
