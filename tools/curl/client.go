@@ -1043,7 +1043,7 @@ func resolveKey(host, port string) string {
 }
 
 func (c *Command) emitArtifact(ctx context.Context, flow *traffic.Flow, size int64) {
-	if c.Events == nil || flow == nil || flow.GetRequest() == nil || flow.GetResponse() == nil {
+	if (c.Events == nil && c.onArtifact == nil) || flow == nil || flow.GetRequest() == nil || flow.GetResponse() == nil {
 		return
 	}
 	summary := struct {
@@ -1059,6 +1059,10 @@ func (c *Command) emitArtifact(ctx context.Context, flow *traffic.Flow, size int
 	}
 	// The compact observation follows CSTX's spray artifact schema. The event
 	// emitter records the producer independently.
+	if c.onArtifact != nil {
+		c.onArtifact(ctx, summary.URL, summary)
+		return
+	}
 	c.EmitArtifactCtx(ctx, "spray", toolpb.ArtifactKindWeb, summary.URL, summary)
 }
 

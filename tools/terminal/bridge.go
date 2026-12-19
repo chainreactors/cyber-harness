@@ -1095,8 +1095,6 @@ func (b *CommandBridge) acquireContext(id string) (context.Context, *coretool.Ex
 }
 
 func (b *CommandBridge) handle(conn net.Conn) {
-	// Read frameReq directly from conn (no bufio read-ahead) so optional
-	// SCM_RIGHTS ancillary data on Unix domain sockets stays aligned.
 	_ = conn.SetReadDeadline(time.Now().Add(bridgeHandshakeBudget))
 	kind, payload, err := readFrame(conn)
 	if err != nil || kind != frameReq {
@@ -1133,19 +1131,6 @@ func (b *CommandBridge) handle(conn net.Conn) {
 
 	stdinBuf := newBridgeStdinBuffer(func(credit uint32) { _ = fc.sendCredit(credit) })
 	defer stdinBuf.Close()
-	stopCancel := context.AfterFunc(callCtx, func() {
-		stdinBuf.CloseWithError(callCtx.Err())
-		// Bound any stdout/stderr write stalled on a full socket buffer so the
-		// host command observes cancellation promptly instead of deadlocking
-		// DrainContext. Use a short budget on parent/timeout cancellation and a
-		// longer grace for cooperative shim SIGINT (frameCancel).
-		grace := 150 * time.Millisecond
-		if baseCtx.Err() == nil {
-			grace = 1500 * time.Millisecond
-		}
-		_ = conn.SetWriteDeadline(time.Now().Add(grace))
-	})
-	defer stopCancel()
 
 	var cancelExitCode atomic.Int32
 	var shimCanceled atomic.Bool
@@ -1153,6 +1138,22 @@ func (b *CommandBridge) handle(conn net.Conn) {
 	if localSess != nil {
 		callCtx = coretool.WithLocalSession(callCtx, localSess)
 	}
+
+	stopCancel := context.AfterFunc(callCtx, func() {
+		stdinBuf.CloseWithError(callCtx.Err())
+		// Bound any stalled socket write so the host command observes
+		// cancellation promptly instead of deadlocking DrainContext. Keep the
+		// write deadline at least as long as RunLocal's shim cancel grace so an
+		// in-flight resource response does not sever the socket before frameExit.
+		grace := 150 * time.Millisecond
+		if baseCtx.Err() == nil {
+			grace = 1500 * time.Millisecond
+		} else if localSess.isActive() {
+			grace = 500 * time.Millisecond
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(grace))
+	})
+	defer stopCancel()
 
 	reader := bufio.NewReader(conn)
 	readDone := make(chan struct{})

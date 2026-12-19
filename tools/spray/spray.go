@@ -22,6 +22,8 @@ import (
 	spraycore "github.com/chainreactors/spray/core"
 	spraypkg "github.com/chainreactors/spray/pkg"
 	"github.com/chainreactors/utils/parsers"
+	gkcfg "github.com/gookit/config/v2"
+	yamldrv "github.com/gookit/config/v2/yaml"
 )
 
 type Command struct {
@@ -104,8 +106,14 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	workDir := c.ExecutionDir(ctx, execution.Dir)
 	args = toolargs.ResolveRelativePaths(args, sprayFileFlags, sprayValueFlags, workDir)
 	args = toolargs.ResolveRelativeExistingPaths(args, sprayExistingFileFlags, sprayValueFlags, workDir)
+	stdin := toolargs.CacheStdin(execution.Stdin)
+	args, cleanupCfg, cfgErr := materializeSprayConfigStreams(ctx, args, workDir, stdin)
+	if cfgErr != nil {
+		return nil, fmt.Errorf("spray: %w", cfgErr)
+	}
+	defer cleanupCfg()
 	origArgs := args
-	rewritten, emptyTarget, cleanup, matErr := toolargs.MaterializeDashStdin(ctx, args, sprayDashFlags, sprayDashLineFlags, sprayDashTargetFlags, sprayValueFlags, execution.Stdin)
+	rewritten, emptyTarget, cleanup, matErr := toolargs.MaterializeDashStdin(ctx, args, sprayDashFlags, sprayDashLineFlags, sprayDashTargetFlags, sprayValueFlags, stdin)
 	if matErr != nil {
 		return nil, fmt.Errorf("spray: %w", matErr)
 	}
@@ -179,6 +187,7 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 			stats = s
 		},
 	}
+	ensureSprayConfigDriver()
 	if err := spraycore.RunWithArgs(ctx, withDefaultScannerFlags(args), runOpts); err != nil {
 		fmt.Fprint(execution.Stdout, buf.String())
 		return nil, fmt.Errorf("spray: %w", err)
@@ -206,8 +215,14 @@ func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
 		return nil
 	}
 	args = toolargs.RewriteFlagValue(args, sprayFormatFlags, sprayValueFlags, "stdin", "-")
+	stdin := toolargs.CacheStdin(os.Stdin)
+	args, cleanupCfg, err := materializeSprayConfigStreams(ctx, args, "", stdin)
+	if err != nil {
+		return fmt.Errorf("spray: %w", err)
+	}
+	defer cleanupCfg()
 	origArgs := args
-	rewritten, emptyTarget, cleanup, err := toolargs.MaterializeDashStdin(ctx, args, sprayDashFlags, sprayDashLineFlags, sprayDashTargetFlags, sprayValueFlags, os.Stdin)
+	rewritten, emptyTarget, cleanup, err := toolargs.MaterializeDashStdin(ctx, args, sprayDashFlags, sprayDashLineFlags, sprayDashTargetFlags, sprayValueFlags, stdin)
 	if err != nil {
 		return fmt.Errorf("spray: %w", err)
 	}
@@ -269,6 +284,7 @@ func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
 			stats = s
 		},
 	}
+	ensureSprayConfigDriver()
 	if err := spraycore.RunWithArgs(ctx, withDefaultScannerFlags(args), runOpts); err != nil {
 		return fmt.Errorf("spray: %w", err)
 	}
@@ -380,11 +396,107 @@ var sprayExplicitInputFlags = map[string]bool{
 	"--print": true, "--init": true, "--version": true,
 }
 
+var sprayConfigDriverOnce sync.Once
+
+// ensureSprayConfigDriver registers gookit/config's YAML driver and "config"
+// struct tag on the global singleton used by upstream spray/core.LoadConfig
+// (upstream only registers it in spray's package main init).
+func ensureSprayConfigDriver() {
+	sprayConfigDriverOnce.Do(func() {
+		gkcfg.WithOptions(func(opt *gkcfg.Options) {
+			opt.DecoderConfig.TagName = "config"
+			opt.ParseDefault = true
+		})
+		gkcfg.AddDriver(yamldrv.Driver)
+	})
+}
+
+var sprayConfigFlags = map[string]bool{
+	"-c": true, "--config": true,
+}
+
+// materializeSprayConfigStreams writes stdin or stream paths passed to -c/--config
+// to a temporary .yaml file because upstream gookit/config selects its YAML decoder
+// from the filename extension.
+func materializeSprayConfigStreams(ctx context.Context, args []string, workDir string, stdin io.Reader) ([]string, func(), error) {
+	var tmpFiles []string
+	cleanup := func() {
+		for _, p := range tmpFiles {
+			_ = os.Remove(p)
+		}
+	}
+	materialize := func(val string) (string, error) {
+		candidate := toolargs.ResolvePath(val, workDir)
+		if !toolargs.IsStreamInputPath(candidate, true) {
+			return val, nil
+		}
+		data, err := toolargs.ReadInputBytes(ctx, candidate, stdin)
+		if err != nil {
+			return "", err
+		}
+		f, err := os.CreateTemp("", "cyber-spray-config-*.yaml")
+		if err != nil {
+			return "", fmt.Errorf("create config temp file: %w", err)
+		}
+		if len(data) > 0 {
+			if _, werr := f.Write(data); werr != nil {
+				_ = f.Close()
+				_ = os.Remove(f.Name())
+				return "", fmt.Errorf("write config temp file: %w", werr)
+			}
+		}
+		if cerr := f.Close(); cerr != nil {
+			_ = os.Remove(f.Name())
+			return "", fmt.Errorf("close config temp file: %w", cerr)
+		}
+		tmpFiles = append(tmpFiles, f.Name())
+		return f.Name(), nil
+	}
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if key, val, ok := strings.Cut(arg, "="); ok {
+			if sprayConfigFlags[key] {
+				rewritten, err := materialize(val)
+				if err != nil {
+					cleanup()
+					return nil, func() {}, err
+				}
+				out = append(out, key+"="+rewritten)
+				continue
+			}
+			out = append(out, arg)
+			continue
+		}
+		if sprayConfigFlags[arg] && i+1 < len(args) {
+			val := args[i+1]
+			i++
+			rewritten, err := materialize(val)
+			if err != nil {
+				cleanup()
+				return nil, func() {}, err
+			}
+			out = append(out, arg, rewritten)
+			continue
+		}
+		if sprayValueFlags[arg] && i+1 < len(args) {
+			out = append(out, arg, args[i+1])
+			i++
+			continue
+		}
+		out = append(out, arg)
+	}
+	return out, cleanup, nil
+}
+
 var sprayDashFlags = map[string]bool{
 	"-l": true, "--list": true,
 	"--raw": true, "--resume": true,
 	"-F": true, "--format": true,
-	"-c": true, "--config": true,
 	"--baseline": true,
 	"-d":         true, "--dict": true,
 	"-r": true, "--rules": true,

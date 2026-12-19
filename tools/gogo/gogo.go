@@ -179,6 +179,7 @@ func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
 	}
 	args = injectGogoProxyURL(args, rt.ProxyURL)
 
+	gogopkg.SetResourceLoader(nil)
 	gogopkg.SetResourceProvider(func(name string) []byte {
 		data, err := rt.Resource(ctx, name)
 		if err != nil {
@@ -188,13 +189,44 @@ func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
 	})
 	defer gogopkg.ResetResourceProvider()
 
+	prevTemplates, prevChain := gogopkg.TemplateMap, gogopkg.ChainExec
+	defer func() {
+		gogopkg.TemplateMap, gogopkg.ChainExec = prevTemplates, prevChain
+	}()
+
 	opts := gogocore.RunOptions{
 		Output: os.Stdout,
+		AfterInit: func() error {
+			if !needsGogoNeutronTemplates(args) {
+				return nil
+			}
+			tm, err := gogopkg.LoadNeutron("")
+			if err != nil {
+				return err
+			}
+			gogopkg.TemplateMap = tm
+			return nil
+		},
 		OnResult: func(r *parsers.GOGOResult) {
 			toolargs.EmitLocalArtifact(rt, "gogo", toolpb.ArtifactKindService, r.GetTarget(), r)
 		},
 	}
 	return gogocore.RunWithArgs(ctx, args, opts)
+}
+
+// needsGogoNeutronTemplates reports whether expanded gogo args require the
+// built-in neutron template set (exploit mode or workflows without --ef).
+func needsGogoNeutronTemplates(args []string) bool {
+	if toolargs.HasAnyFlag(args, map[string]bool{"--ef": true}, gogoValueFlags) {
+		return false
+	}
+	if toolargs.BoolFlagEnabledWith(args, map[string]bool{"-e": true, "--exploit": true}, gogoValueFlags) {
+		return true
+	}
+	return toolargs.HasAnyFlag(args, map[string]bool{
+		"-E": true, "--exploit-name": true,
+		"-w": true, "--workflow": true,
+	}, gogoValueFlags)
 }
 
 func gogoResourceHandler(provider func(string) []byte) func(context.Context, string) ([]byte, error) {

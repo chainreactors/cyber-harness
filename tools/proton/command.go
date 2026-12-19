@@ -162,6 +162,10 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 // stdin/stdout/stderr, CWD, and host-served rule resources + artifact forwarding.
 func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
 	workDir, _ := os.Getwd()
+	logger := telemetry.NopLogger()
+	if DebugFlagEnabled(rt.Args) {
+		logger = telemetry.NewLogger(telemetry.LogConfig{Debug: true, Output: os.Stderr})
+	}
 	provider := func(name string) []byte {
 		data, err := rt.Resource(ctx, name)
 		if err != nil {
@@ -169,7 +173,7 @@ func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
 		}
 		return data
 	}
-	return runProton(ctx, rt.Args, workDir, os.Stdin, os.Stdout, os.Stderr, provider, rt.ExcludePaths, telemetry.NopLogger(), func(target string, f *file.Finding) {
+	return runProton(ctx, rt.Args, workDir, os.Stdin, os.Stdout, os.Stderr, provider, rt.ExcludePaths, logger, func(target string, f *file.Finding) {
 		toolargs.EmitLocalArtifact(rt, "proton", toolpb.ArtifactKindVuln, target, f)
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 
 	aop "github.com/chainreactors/cyber/aop"
+	toolpb "github.com/chainreactors/cyber/aop/tool"
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/tools/toolargs"
@@ -19,6 +20,7 @@ import (
 // instead of announcing itself as a scanner.
 type Command struct {
 	toolargs.Base
+	onArtifact func(ctx context.Context, target string, summary any)
 }
 
 // compatibilityVersion is intentionally explicit instead of inheriting the
@@ -130,10 +132,11 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	if sess := coretool.LocalSessionFromContext(ctx); sess != nil && sess.Supports("curl") {
 		egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
 		return nil, sess.RunLocal(ctx, coretool.LocalSpec{
-			Command:  "curl",
-			Args:     execution.Args,
-			ProxyURL: egress.ProxyURL,
-			CAPath:   egress.CAPath,
+			Command:    "curl",
+			Args:       execution.Args,
+			ProxyURL:   egress.ProxyURL,
+			CAPath:     egress.CAPath,
+			OnArtifact: c.LocalArtifactHandler(),
 		})
 	}
 
@@ -154,6 +157,9 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 // authorized MITM hub egress while preserving native OS pipes, /dev/fd/N, and CWD.
 func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
 	c := New()
+	c.onArtifact = func(_ context.Context, target string, summary any) {
+		toolargs.EmitLocalArtifact(rt, "spray", toolpb.ArtifactKindWeb, target, summary)
+	}
 	req, err := Parse(rt.Args)
 	if err != nil {
 		return err

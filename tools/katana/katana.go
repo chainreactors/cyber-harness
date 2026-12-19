@@ -162,7 +162,11 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 // process globals, native CWD, and host-authorized egress + artifact forwarding.
 func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
 	workDir, _ := os.Getwd()
-	return runKatana(ctx, rt.Args, workDir, rt.ProxyURL, os.Stdin, os.Stdout, os.Stderr, telemetry.NopLogger(), func(target string, r *katanaoutput.Result) {
+	logger := telemetry.NopLogger()
+	if DebugFlagEnabled(rt.Args) {
+		logger = telemetry.NewLogger(telemetry.LogConfig{Debug: true, Output: os.Stderr})
+	}
+	return runKatana(ctx, rt.Args, workDir, rt.ProxyURL, os.Stdin, os.Stdout, os.Stderr, logger, func(target string, r *katanaoutput.Result) {
 		toolargs.EmitLocalArtifact(rt, "katana", toolpb.ArtifactKindWeb, target, r)
 	})
 }
@@ -536,7 +540,7 @@ func registerKatanaFlags(options *katanatypes.Options, raw *katanaRawFileSlices)
 
 func resolveKatanaOptions(ctx context.Context, options *katanatypes.Options, raw *katanaRawFileSlices, workDir string, stdin io.Reader) (bool, error) {
 	// Resolve against workDir BEFORE validating so relative traversals such as
-	// ../../dev/fd/4 and workDir symlinks cannot bypass WithAllowedFDs.
+	// ../../dev/fd/4 and workDir symlinks cannot bypass non-stream validation.
 	for _, field := range []*string{
 		&options.Resume,
 		&options.FormConfig,

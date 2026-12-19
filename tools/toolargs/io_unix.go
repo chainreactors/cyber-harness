@@ -67,7 +67,7 @@ func inspectDiskPath(value string) (streamPathKind, error) {
 			}
 			target, rerr := os.Readlink(next)
 			if rerr != nil {
-				return streamPathRegular, nil //nolint:nilerr
+				return streamPathRegular, nil //nolint:nilerr // Let the actual open report unreadable symlink targets.
 			}
 			targetParts := splitSlashComponents(target)
 			if strings.HasPrefix(target, "/") {
@@ -90,14 +90,15 @@ func inspectDiskPath(value string) (streamPathKind, error) {
 }
 
 // openLocalStreamInput opens a native process-substitution /dev/fd/N (<(cmd))
-// or FIFO inside a shim-local subprocess. Explicitly enabling O_NONBLOCK before
-// os.NewFile ensures Go registers the descriptor with its runtime poller even
-// on macOS where open("/dev/fd/N", O_NONBLOCK) inherits the original FD's mode.
+// or FIFO inside a shim-local subprocess. Enabling O_NONBLOCK before os.NewFile
+// ensures Go registers the descriptor with its runtime poller so SetReadDeadline
+// cancels stalled /dev/fd/N pipes (even on macOS) and connected named FIFOs.
 func openLocalStreamInput(value string, isFD bool) (*os.File, error) {
-	if !isFD {
-		return os.Open(value)
+	flags := syscall.O_RDONLY | syscall.O_CLOEXEC
+	if isFD {
+		flags |= syscall.O_NONBLOCK
 	}
-	fd, err := syscall.Open(value, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Open(value, flags, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: value, Err: err}
 	}
@@ -111,18 +112,14 @@ func openLocalStreamInput(value string, isFD bool) (*os.File, error) {
 // openLocalStreamOutput opens a native process-substitution /dev/fd/N (>(cmd))
 // or FIFO inside a shim-local subprocess. On macOS, O_CREATE|O_TRUNC fails on
 // /dev/fd/N with EACCES, and setting O_NONBLOCK before os.NewFile enables Go's
-// runtime poller for write deadlines (e.g. curl -m on a stalled pipe).
+// runtime poller for write deadlines on both /dev/fd/N pipes and connected FIFOs.
 func openLocalStreamOutput(value string, appendMode, isFD bool) (io.WriteCloser, error) {
-	if !isFD {
-		flags := os.O_WRONLY
-		if appendMode {
-			flags |= os.O_APPEND
-		}
-		return os.OpenFile(value, flags, 0)
-	}
-	flags := syscall.O_WRONLY | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+	flags := syscall.O_WRONLY | syscall.O_CLOEXEC
 	if appendMode {
 		flags |= syscall.O_APPEND
+	}
+	if isFD {
+		flags |= syscall.O_NONBLOCK
 	}
 	fd, err := syscall.Open(value, flags, 0)
 	if err != nil {

@@ -9,6 +9,8 @@ import (
 	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/chainreactors/neutron/operators"
 	neutronhttp "github.com/chainreactors/neutron/protocols/http"
+	neutronnet "github.com/chainreactors/neutron/protocols/network"
+	neutronssl "github.com/chainreactors/neutron/protocols/ssl"
 	"github.com/chainreactors/neutron/templates"
 	sdkneutron "github.com/chainreactors/sdk/neutron"
 	"github.com/chainreactors/sdk/pkg/association"
@@ -370,7 +372,7 @@ http:
 		t.Fatalf("loaded = %#v, want [stdin-poc]", loaded)
 	}
 
-	// 2. Unforwarded /dev/fd/N must be rejected on both -t and -o under WithAllowedFDs.
+	// 2. Unforwarded /dev/fd/N must be rejected on both -t and -o under host-bridge mode.
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -388,7 +390,7 @@ http:
 	} {
 		var out bytes.Buffer
 		if _, err := cmd.Run(guarded, &coretool.Execution{Args: args, Stdout: &out, Stderr: &out}); err == nil {
-			t.Fatalf("neutron %v succeeded under WithAllowedFDs guard", args)
+			t.Fatalf("neutron %v succeeded under host-bridge guard", args)
 		}
 	}
 }
@@ -466,7 +468,7 @@ func TestNeutronInputFlagPositionalArgsCachedStdinAndSymlinkOutput(t *testing.T)
 		return
 	}
 
-	// 4. Symlink `-o` pointing to an unforwarded /dev/fd/N must be rejected under WithAllowedFDs.
+	// 4. Symlink `-o` pointing to an unforwarded /dev/fd/N must be rejected under host-bridge mode.
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -487,5 +489,99 @@ func TestNeutronInputFlagPositionalArgsCachedStdinAndSymlinkOutput(t *testing.T)
 		Stderr: &out,
 	}); err == nil || !strings.Contains(err.Error(), "not forwarded") {
 		t.Fatalf("neutron -o <fd-symlink> err = %v, want unforwarded FD error", err)
+	}
+}
+
+func TestLocalResourceHandlerRoundTripsHexAndAliasTemplates(t *testing.T) {
+	// Include both an ASCII-hex-like sequence ("3132" -> "12", which would
+	// double-decode to 0x12 if Encoding="hex" survived re-compilation) and
+	// raw non-UTF-8 bytes ("fffe0001"), plus tcp/tls request aliases.
+	tpls := []*templates.Template{
+		{
+			Id:   "hex-http",
+			Info: templates.Info{Name: "Hex HTTP", Severity: "low"},
+			RequestsHTTP: []*neutronhttp.Request{
+				{
+					Method: "GET",
+					Path:   []string{"{{BaseURL}}"},
+					Operators: operators.Operators{
+						Matchers: []*operators.Matcher{
+							{Type: "word", Encoding: "hex", Words: []string{"3132", "fffe0001"}},
+						},
+					},
+				},
+			},
+		},
+		{
+			Id:   "tcp-alias",
+			Info: templates.Info{Name: "TCP Alias", Severity: "low"},
+			RequestsTCP: []*neutronnet.Request{
+				{
+					Address: []string{"{{Hostname}}"},
+					Inputs:  []*neutronnet.Input{{Data: "PING\r\n"}},
+					Operators: operators.Operators{
+						Matchers: []*operators.Matcher{{Type: "word", Words: []string{"PONG"}}},
+					},
+				},
+			},
+		},
+		{
+			Id:   "tls-alias",
+			Info: templates.Info{Name: "TLS Alias", Severity: "low"},
+			RequestsTLS: []*neutronssl.Request{
+				{
+					Address: "{{Host}}:{{Port}}",
+					Operators: operators.Operators{
+						Matchers: []*operators.Matcher{{Type: "word", Words: []string{"example"}}},
+					},
+				},
+			},
+		},
+	}
+
+	hostEng, err := sdkneutron.NewEngine(sdkneutron.NewConfig().WithTemplates(tpls))
+	if err != nil {
+		t.Fatalf("NewEngine(host): %v", err)
+	}
+	defer hostEng.Close()
+
+	cmd := New(hostEng, nil)
+	rt := coretool.NewLocalRuntime("neutron", nil, "", "", nil, cmd.localResourceHandler(), nil, nil)
+	selected, err := selectLocalNeutronTemplates(t.Context(), rt, options{IDs: []string{"hex-http", "tcp-alias", "tls-alias"}})
+	if err != nil {
+		t.Fatalf("selectLocalNeutronTemplates: %v", err)
+	}
+	localEng, err := sdkneutron.NewEngine(sdkneutron.NewConfig().WithTemplates(selected))
+	if err != nil {
+		t.Fatalf("NewEngine(local): %v", err)
+	}
+	defer localEng.Close()
+
+	byID := make(map[string]*templates.Template, len(localEng.Get()))
+	for _, tmpl := range localEng.Get() {
+		byID[tmpl.Id] = tmpl
+	}
+
+	hexTpl := byID["hex-http"]
+	if hexTpl == nil || len(hexTpl.RequestsHTTP) != 1 || len(hexTpl.RequestsHTTP[0].Matchers) != 1 {
+		t.Fatalf("unexpected hex-http after round-trip: %+v", hexTpl)
+	}
+	gotWords := hexTpl.RequestsHTTP[0].Matchers[0].Words
+	wantWords := []string{"12", "\xff\xfe\x00\x01"}
+	if len(gotWords) != len(wantWords) || gotWords[0] != wantWords[0] || gotWords[1] != wantWords[1] {
+		t.Fatalf("hex matcher words after round-trip = %x, want %x", gotWords, wantWords)
+	}
+	// Host template must not have been mutated by localResourceHandler.
+	for _, ht := range hostEng.Get() {
+		if ht.Id == "hex-http" && ht.RequestsHTTP[0].Matchers[0].Encoding != "hex" {
+			t.Fatalf("host template matcher encoding was mutated to %q", ht.RequestsHTTP[0].Matchers[0].Encoding)
+		}
+	}
+
+	if tcpTpl := byID["tcp-alias"]; tcpTpl == nil || len(tcpTpl.RequestsNetwork) != 1 {
+		t.Fatalf("tcp-alias RequestsNetwork count = %v, want 1 (must not duplicate)", tcpTpl)
+	}
+	if tlsTpl := byID["tls-alias"]; tlsTpl == nil || len(tlsTpl.RequestsSSL) != 1 {
+		t.Fatalf("tls-alias RequestsSSL count = %v, want 1 (must not duplicate)", tlsTpl)
 	}
 }

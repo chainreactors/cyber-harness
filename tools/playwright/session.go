@@ -72,6 +72,9 @@ type Session struct {
 
 	// attached marks sessions created via attach (external browser, not launched by us).
 	attached bool
+
+	// closing serializes concurrent execClose calls for this session (guarded by Command.sessionsMu).
+	closing bool
 }
 
 type routeEntry struct {
@@ -525,10 +528,25 @@ func (c *Command) execClose(ctx context.Context, args []string) (string, error) 
 
 	c.sessionsMu.Lock()
 	sess, ok := c.sessions[name]
-	c.sessionsMu.Unlock()
 	if !ok {
+		c.sessionsMu.Unlock()
 		return "", fmt.Errorf("playwright close: session %q not found", name)
 	}
+	if sess.closing {
+		c.sessionsMu.Unlock()
+		return "", fmt.Errorf("playwright close: session %q is already closing", name)
+	}
+	sess.closing = true
+	c.sessionsMu.Unlock()
+
+	completed := false
+	defer func() {
+		if !completed {
+			c.sessionsMu.Lock()
+			sess.closing = false
+			c.sessionsMu.Unlock()
+		}
+	}()
 
 	storPath := saveStor
 	if storPath == "" {
@@ -558,18 +576,30 @@ func (c *Command) execClose(ctx context.Context, args []string) (string, error) 
 	}
 
 	var sb strings.Builder
-	if resolvedStor != "" && sess.Page != nil {
+	if resolvedStor != "" {
 		// Distinguish page-collection errors (crashed/closed page: warn and
 		// still close so we never strand a zombie session) from output write
 		// errors (preserve session so the user can retry another path).
-		data, collectErr := collectStorageState(sess.Page)
-		if collectErr != nil {
-			sb.WriteString(fmt.Sprintf("Warning: save-storage failed: %v\n", collectErr))
-		} else {
-			if err := writeFile(ctx, resolvedStor, data); err != nil {
-				return "", fmt.Errorf("playwright close: save-storage: %w", err)
+		var (
+			hasPage    bool
+			data       []byte
+			collectErr error
+		)
+		sess.opMu.Lock()
+		if sess.Page != nil {
+			hasPage = true
+			data, collectErr = collectStorageState(sess.Page)
+		}
+		sess.opMu.Unlock()
+		if hasPage {
+			if collectErr != nil {
+				sb.WriteString(fmt.Sprintf("Warning: save-storage failed: %v\n", collectErr))
+			} else {
+				if err := writeFile(ctx, resolvedStor, data); err != nil {
+					return "", fmt.Errorf("playwright close: save-storage: %w", err)
+				}
+				sb.WriteString(fmt.Sprintf("Storage saved: %s\n", storPath))
 			}
-			sb.WriteString(fmt.Sprintf("Storage saved: %s\n", storPath))
 		}
 	}
 	if resolvedHAR != "" {
@@ -589,66 +619,27 @@ func (c *Command) execClose(ctx context.Context, args []string) (string, error) 
 	}
 
 	c.sessionsMu.Lock()
+	removed := false
 	if cur, exists := c.sessions[name]; exists && cur == sess {
 		delete(c.sessions, name)
+		removed = true
 	}
+	sess.closing = false
+	completed = true
 	c.sessionsMu.Unlock()
 
 	if sess.rec != nil && sess.rec.len() > 0 {
 		sb.WriteString(fmt.Sprintf("Warning: %d recorded actions not saved (use 'record --dump' or 'record --save' before closing)\n", sess.rec.len()))
 	}
-	sess.cleanup()
+	if removed {
+		sess.cleanup()
+	}
 	sb.WriteString(fmt.Sprintf("Session %q closed", sess.Name))
 	return sb.String(), nil
 }
 
 func isStdoutOutputPath(p string) bool {
 	return p == "-" || (p != "" && toolargs.IsStdoutPath(p))
-}
-
-func (c *Command) closeSession(ctx context.Context, sess *Session, saveStor, saveHAR string) (string, error) {
-	var sb strings.Builder
-
-	// Save storage state before cleanup.
-	storPath := saveStor
-	if storPath == "" {
-		storPath = sess.saveStoragePath
-	}
-	if storPath != "" && sess.Page != nil {
-		if err := saveStorageState(ctx, sess.Page, c.resolveExecPath(ctx, storPath)); err != nil {
-			sb.WriteString(fmt.Sprintf("Warning: save-storage failed: %v\n", err))
-		} else {
-			sb.WriteString(fmt.Sprintf("Storage saved: %s\n", storPath))
-		}
-	}
-
-	// Save HAR before cleanup.
-	harPath := saveHAR
-	if harPath == "" {
-		harPath = sess.saveHARPath
-	}
-	if harPath != "" {
-		sess.networkMu.Lock()
-		if sess.networkRecorder != nil {
-			entries := sess.networkRecorder.snapshot()
-			sess.networkMu.Unlock()
-			if err := writeHAR(ctx, c.resolveExecPath(ctx, harPath), entries); err != nil {
-				sb.WriteString(fmt.Sprintf("Warning: save-har failed: %v\n", err))
-			} else {
-				sb.WriteString(fmt.Sprintf("HAR saved: %s (%d entries)\n", harPath, len(entries)))
-			}
-		} else {
-			sess.networkMu.Unlock()
-		}
-	}
-
-	if sess.rec != nil && sess.rec.len() > 0 {
-		sb.WriteString(fmt.Sprintf("Warning: %d recorded actions not saved (use 'record --dump' or 'record --save' before closing)\n", sess.rec.len()))
-	}
-
-	sess.cleanup()
-	sb.WriteString(fmt.Sprintf("Session %q closed", sess.Name))
-	return sb.String(), nil
 }
 
 // execSessions lists all active sessions.

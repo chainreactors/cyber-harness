@@ -278,6 +278,16 @@ func newBridgeLocalSession(fc *frameConn, conn net.Conn, commands []string, stdi
 	}
 }
 
+func (s *bridgeLocalSession) isActive() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	active := s.active != nil
+	s.mu.Unlock()
+	return active
+}
+
 func (s *bridgeLocalSession) Supports(command string) bool {
 	if s == nil || len(s.supported) == 0 {
 		return false
@@ -375,6 +385,9 @@ func localResultToError(res localDoneResult, ctx context.Context) error {
 			return ctx.Err()
 		}
 		return context.Canceled
+	}
+	if ctx != nil && ctx.Err() != nil && res.code != 0 {
+		return &coretool.LocalExitError{Code: res.code, Err: ctx.Err()}
 	}
 	if res.err != nil {
 		return res.err

@@ -116,7 +116,7 @@ func testLocalRunners() map[string]coretool.LocalRunner {
 				return nil
 			case "fail":
 				return fmt.Errorf("boom-once")
-			case "sleep_coop":
+			case "sleep_coop", "sleep_coop_timeout":
 				fmt.Fprintln(os.Stdout, "READY")
 				<-ctx.Done()
 				return ctx.Err()
@@ -317,7 +317,13 @@ func TestBridgeLocalGuardrailsResourcesArtifactsAndCancel(t *testing.T) {
 					if sess == nil || !sess.Supports("local_io") {
 						return nil, fmt.Errorf("expected local session")
 					}
-					return nil, sess.RunLocal(ctx, coretool.LocalSpec{
+					runCtx := ctx
+					var runCancel context.CancelFunc
+					if len(e.Args) > 0 && e.Args[0] == "sleep_coop_timeout" {
+						runCtx, runCancel = context.WithTimeout(ctx, 200*time.Millisecond)
+						defer runCancel()
+					}
+					return nil, sess.RunLocal(runCtx, coretool.LocalSpec{
 						Command: "local_io",
 						Args:    e.Args,
 						Resource: func(_ context.Context, name string) ([]byte, error) {
@@ -411,7 +417,51 @@ func TestBridgeLocalGuardrailsResourcesArtifactsAndCancel(t *testing.T) {
 		t.Fatalf("local SIGTERM exit=%d out=%q, want 143", info.ExitStatus(), out)
 	}
 
-	// 6. Host timeout terminates even an unresponsive local runner cleanly.
+	// 6. Local run timeout preserves context.DeadlineExceeded sentinel error on host.
+	completedMu.Lock()
+	completedErrs = nil
+	completedMu.Unlock()
+	if _, err := bash.RunForeground(t.Context(), "local_io sleep_coop_timeout", Options{Timeout: 5 * time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	completedMu.Lock()
+	var sawDeadline bool
+	for _, cerr := range completedErrs {
+		if errors.Is(cerr, context.DeadlineExceeded) {
+			sawDeadline = true
+			break
+		}
+	}
+	gotErrs := append([]error(nil), completedErrs...)
+	completedMu.Unlock()
+	if !sawDeadline {
+		t.Fatalf("expected context.DeadlineExceeded in CommandCompleted errors, got %v", gotErrs)
+	}
+
+	// 7. Host cancellation preserves context.Canceled sentinel error on cooperative local runners.
+	completedMu.Lock()
+	completedErrs = nil
+	completedMu.Unlock()
+	coopCtx, coopCancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer coopCancel()
+	if _, err := bash.RunForeground(coopCtx, "local_io sleep_coop", Options{Timeout: 5 * time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	completedMu.Lock()
+	var sawCanceled bool
+	for _, cerr := range completedErrs {
+		if errors.Is(cerr, context.Canceled) || errors.Is(cerr, context.DeadlineExceeded) {
+			sawCanceled = true
+			break
+		}
+	}
+	gotErrs = append([]error(nil), completedErrs...)
+	completedMu.Unlock()
+	if !sawCanceled {
+		t.Fatalf("expected context cancellation error in CommandCompleted, got %v", gotErrs)
+	}
+
+	// 8. Host timeout terminates even an unresponsive local runner cleanly.
 	started := time.Now()
 	tctx, tcancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer tcancel()

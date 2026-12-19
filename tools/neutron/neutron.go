@@ -19,6 +19,10 @@ import (
 	"github.com/chainreactors/cyber/core/truncate"
 	scanengine "github.com/chainreactors/cyber/tools/scan/engine"
 	"github.com/chainreactors/cyber/tools/toolargs"
+	neutronop "github.com/chainreactors/neutron/operators"
+	neutronhttp "github.com/chainreactors/neutron/protocols/http"
+	neutronnet "github.com/chainreactors/neutron/protocols/network"
+	neutronssl "github.com/chainreactors/neutron/protocols/ssl"
 	"github.com/chainreactors/neutron/templates"
 	sdkneutron "github.com/chainreactors/sdk/neutron"
 	"github.com/chainreactors/sdk/pkg/association"
@@ -186,7 +190,11 @@ func (c *Command) localResourceHandler() func(context.Context, string) ([]byte, 
 			if len(selected) == 0 {
 				return []byte("[]"), nil
 			}
-			return yaml.Marshal(selected)
+			sanitized := make([]*templates.Template, 0, len(selected))
+			for _, tmpl := range selected {
+				sanitized = append(sanitized, cloneTemplateForMarshal(tmpl))
+			}
+			return yaml.Marshal(sanitized)
 		}
 		if raw, ok := strings.CutPrefix(name, "finger_ids:"); ok {
 			var req neutronFingerIDsReq
@@ -209,10 +217,136 @@ func (c *Command) localResourceHandler() func(context.Context, string) ([]byte, 
 // the invocation's exact egress proxy URL.
 func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
 	workDir, _ := os.Getwd()
-	_, err := runNeutron(ctx, rt.Args, workDir, rt.ProxyURL, os.Stdin, os.Stdout, os.Stderr, telemetry.NopLogger(), nil, nil, rt, func(target string, record *sdktypes.TemplateResult) {
+	logger := telemetry.NopLogger()
+	if DebugFlagEnabled(rt.Args) {
+		logger = telemetry.NewLogger(telemetry.LogConfig{Debug: true, Output: os.Stderr})
+	}
+	_, err := runNeutron(ctx, rt.Args, workDir, rt.ProxyURL, os.Stdin, os.Stdout, os.Stderr, logger, nil, nil, rt, func(target string, record *sdktypes.TemplateResult) {
 		toolargs.EmitLocalArtifact(rt, "neutron", toolpb.ArtifactKindVuln, target, record)
 	})
 	return err
+}
+
+// cloneTemplateForMarshal prepares an already-compiled host template for YAML
+// round-trip into a shim subprocess without mutating the host template:
+//   - clears RequestsTCP/RequestsUDP/RequestsTLS once merged into
+//     RequestsNetwork/RequestsSSL by Template.Compile so recompilation does not
+//     duplicate protocol requests.
+//   - clears Matcher.Encoding="hex" once CompileMatchers has already decoded
+//     Matcher.Words in place so recompilation does not double-decode bytes.
+func cloneTemplateForMarshal(t *templates.Template) *templates.Template {
+	if t == nil || t.Executor == nil {
+		return t
+	}
+	cp := *t
+	if len(cp.RequestsNetwork) > 0 {
+		cp.RequestsTCP = nil
+		cp.RequestsUDP = nil
+	}
+	if len(cp.RequestsSSL) > 0 {
+		cp.RequestsTLS = nil
+	}
+	if len(cp.RequestsHTTP) > 0 {
+		cp.RequestsHTTP = cloneHTTPRequestsForMarshal(cp.RequestsHTTP)
+	}
+	if len(cp.Requests) > 0 {
+		cp.Requests = cloneHTTPRequestsForMarshal(cp.Requests)
+	}
+	if len(cp.RequestsNetwork) > 0 {
+		cp.RequestsNetwork = cloneNetworkRequestsForMarshal(cp.RequestsNetwork)
+	}
+	if len(cp.RequestsSSL) > 0 {
+		cp.RequestsSSL = cloneSSLRequestsForMarshal(cp.RequestsSSL)
+	}
+	return &cp
+}
+
+func cloneHTTPRequestsForMarshal(in []*neutronhttp.Request) []*neutronhttp.Request {
+	var out []*neutronhttp.Request
+	for i, req := range in {
+		if req == nil {
+			continue
+		}
+		sanitized, changed := sanitizeMatchersForMarshal(req.Matchers)
+		if !changed {
+			continue
+		}
+		if out == nil {
+			out = append([]*neutronhttp.Request(nil), in...)
+		}
+		reqCopy := *req
+		reqCopy.Matchers = sanitized
+		out[i] = &reqCopy
+	}
+	if out == nil {
+		return in
+	}
+	return out
+}
+
+func cloneNetworkRequestsForMarshal(in []*neutronnet.Request) []*neutronnet.Request {
+	var out []*neutronnet.Request
+	for i, req := range in {
+		if req == nil {
+			continue
+		}
+		sanitized, changed := sanitizeMatchersForMarshal(req.Matchers)
+		if !changed {
+			continue
+		}
+		if out == nil {
+			out = append([]*neutronnet.Request(nil), in...)
+		}
+		reqCopy := *req
+		reqCopy.Matchers = sanitized
+		out[i] = &reqCopy
+	}
+	if out == nil {
+		return in
+	}
+	return out
+}
+
+func cloneSSLRequestsForMarshal(in []*neutronssl.Request) []*neutronssl.Request {
+	var out []*neutronssl.Request
+	for i, req := range in {
+		if req == nil {
+			continue
+		}
+		sanitized, changed := sanitizeMatchersForMarshal(req.Matchers)
+		if !changed {
+			continue
+		}
+		if out == nil {
+			out = append([]*neutronssl.Request(nil), in...)
+		}
+		reqCopy := *req
+		reqCopy.Matchers = sanitized
+		out[i] = &reqCopy
+	}
+	if out == nil {
+		return in
+	}
+	return out
+}
+
+func sanitizeMatchersForMarshal(in []*neutronop.Matcher) ([]*neutronop.Matcher, bool) {
+	var out []*neutronop.Matcher
+	for i, m := range in {
+		if m == nil || m.Encoding != "hex" {
+			continue
+		}
+		if out == nil {
+			out = append([]*neutronop.Matcher(nil), in...)
+		}
+		mCopy := *m
+		mCopy.Encoding = ""
+		out[i] = &mCopy
+	}
+	if out == nil {
+		return in, false
+	}
+	return out, true
 }
 
 func runNeutron(

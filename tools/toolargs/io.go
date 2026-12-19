@@ -557,16 +557,8 @@ func MaterializeDashStdin(
 		if rawLoaded {
 			return rawData, nil
 		}
-		if stdin == nil {
-			return nil, fmt.Errorf("stdin is unavailable for stdin input")
-		}
-		rc := wrapCancelReader(ctx, stdin, nil)
-		data, rerr := io.ReadAll(rc)
-		_ = rc.Close()
+		data, rerr := ReadInputBytes(ctx, "-", stdin)
 		if rerr != nil {
-			if ctx != nil && ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
 			return nil, rerr
 		}
 		rawData = data

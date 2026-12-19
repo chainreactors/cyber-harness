@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -342,6 +343,47 @@ func TestPlaywrightExecutionDirAndFDAllowlist(t *testing.T) {
 	cmd.sessionsMu.Unlock()
 	if !stillPresent {
 		t.Fatal("session was deleted despite save-har write failure")
+	}
+
+	// Retry after write failure must still work (closing flag cleared on error).
+	harOK := filepath.Join(execDir, "ok.har")
+	if _, err := cmd.Run(guarded, &coretool.Execution{
+		Args:   []string{"close", "s_keep", "--save-har", harOK},
+		Dir:    execDir,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("retry close after write failure failed: %v", err)
+	}
+
+	// Concurrent close calls on the same session must serialize cleanly with
+	// exactly one success and zero data races.
+	cmd.sessionsMu.Lock()
+	cmd.sessions["s_race"] = &Session{Name: "s_race", networkRecorder: &networkRecorder{}}
+	cmd.sessionsMu.Unlock()
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = cmd.Run(guarded, &coretool.Execution{
+				Args:   []string{"close", "s_race", "--save-har", filepath.Join(execDir, fmt.Sprintf("race-%d.har", idx))},
+				Dir:    execDir,
+				Stdout: io.Discard,
+				Stderr: io.Discard,
+			})
+		}(i)
+	}
+	wg.Wait()
+	succeeded := 0
+	for _, e := range errs {
+		if e == nil {
+			succeeded++
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("concurrent close succeeded %d times, want 1 (errs=%v)", succeeded, errs)
 	}
 }
 

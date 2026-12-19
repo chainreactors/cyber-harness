@@ -247,7 +247,7 @@ func parseScannerCLI(scannerName string, rootArgs, scannerRest []string, stdout 
 	} else {
 		scannerArgs = append([]string(nil), scannerRest...)
 	}
-	if scannerBoolFlagEnabled(scannerArgs, "--debug") {
+	if scannerDebugFlagEnabledFor(scannerName, scannerArgs) {
 		option.Debug = true
 	}
 	if err := cfg.ResolveOutputFormat(&option); err != nil {

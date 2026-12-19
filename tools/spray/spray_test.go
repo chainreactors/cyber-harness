@@ -355,7 +355,44 @@ func TestSprayFDAllowlistAndHelpValueBoundary(t *testing.T) {
 	} {
 		var out bytes.Buffer
 		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: t.TempDir(), Stdout: &out, Stderr: &out}); err == nil {
-			t.Fatalf("spray %v succeeded under WithAllowedFDs guard", badArgs)
+			t.Fatalf("spray %v succeeded under host-bridge guard", badArgs)
+		}
+	}
+}
+
+func TestSprayConfigStreamMaterializesWithYAMLSuffix(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("<html><title>ConfigStreamOK</title></html>"))
+	}))
+	defer srv.Close()
+
+	cmd := New(nil)
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-c", "-", "-u", srv.URL, "-j"},
+		Dir:    t.TempDir(),
+		Stdin:  strings.NewReader("threads: 1\n"),
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("spray -c - error = %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "ConfigStreamOK") {
+		t.Fatalf("spray -c - missing title in output:\n%s", out.String())
+	}
+
+	// Host-bridge mode still rejects /dev/fd/N passed to -c.
+	if r, w, err := os.Pipe(); err == nil {
+		defer r.Close()
+		defer w.Close()
+		out.Reset()
+		if _, err := cmd.Run(toolargs.WithHostBridge(t.Context()), &coretool.Execution{
+			Args:   []string{"-c", fmt.Sprintf("/dev/fd/%d", r.Fd()), "-u", srv.URL},
+			Dir:    t.TempDir(),
+			Stdout: &out,
+			Stderr: &out,
+		}); err == nil {
+			t.Fatal("spray -c /dev/fd/N succeeded under host-bridge guard")
 		}
 	}
 }
