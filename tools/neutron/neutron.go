@@ -3,7 +3,6 @@ package neutron
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -183,10 +182,7 @@ func (c *Command) localResourceHandler() func(context.Context, string) ([]byte, 
 				MaxPerFinger:      req.MaxPerFinger,
 				TemplateList:      req.TemplateList,
 			}
-			selected, filtered := selectNeutronTemplates(c.engine, c.index, opts)
-			if !filtered && len(selected) == 0 {
-				selected = nonNilSortedTemplates(c.engine.Get())
-			}
+			selected, _ := selectNeutronTemplates(c.engine, c.index, opts)
 			if len(selected) == 0 {
 				return []byte("[]"), nil
 			}
@@ -433,10 +429,7 @@ func runNeutron(
 		IDs:                 expandCSV(flags.TemplateID),
 		ExcludeIDs:          expandCSV(flags.ExcludeID),
 		MaxPerFinger:        flags.MaxPerFinger,
-		Concurrency:         flags.Concurrency,
-		RateLimit:           flags.RateLimit,
 		TemplateList:        flags.TemplateList,
-		Debug:               flags.Debug,
 	}
 	if err := validateNeutronSeverities(opts.Severities, opts.ExcludeSeverities); err != nil {
 		return nil, err
@@ -454,13 +447,10 @@ func runNeutron(
 	} else {
 		var filtered bool
 		selected, filtered = selectNeutronTemplates(hostEngine, hostIndex, opts)
-		if filtered && len(selected) == 0 {
-			return nil, fmt.Errorf("neutron: no templates selected")
-		}
 		if len(selected) == 0 {
-			selected = nonNilSortedTemplates(hostEngine.Get())
-		}
-		if len(selected) == 0 {
+			if filtered {
+				return nil, fmt.Errorf("neutron: no templates selected")
+			}
 			return nil, fmt.Errorf("neutron: no templates available")
 		}
 		execEngine = hostEngine
@@ -475,25 +465,27 @@ func runNeutron(
 	}
 
 	if execEngine == nil {
-		cfg := sdkneutron.NewConfig().WithProxy(proxyURL).WithTemplates(selected)
+		cfg := sdkneutron.NewConfig().WithProxy(proxyURL)
+		if !opts.RestrictToTemplates {
+			cfg = cfg.WithTemplates(selected)
+		}
 		eng, err := sdkneutron.NewEngine(cfg)
 		if err != nil {
 			return nil, fmt.Errorf("neutron: initialize engine: %w", err)
 		}
 		execEngine = eng
 		closeExecEngine = func() { _ = eng.Close() }
-		selected = nonNilSortedTemplates(eng.Get())
-		if len(selected) == 0 {
-			closeExecEngine()
-			return nil, fmt.Errorf("neutron: no templates available")
+		if !opts.RestrictToTemplates {
+			selected = nonNilSortedTemplates(eng.Get())
+			if len(selected) == 0 {
+				closeExecEngine()
+				return nil, fmt.Errorf("neutron: no templates available")
+			}
 		}
 	}
 	if closeExecEngine != nil {
 		defer closeExecEngine()
 	}
-
-	opts.Templates = selected
-	opts.RestrictToTemplates = true
 
 	if logger != nil {
 		logger.Infof("neutron action=testing targets=%d templates=%d concurrency=%d rate_limit=%d", len(targets), len(selected), flags.Concurrency, flags.RateLimit)
@@ -506,12 +498,7 @@ func runNeutron(
 	errSamples := truncate.NewSamples(neutronMaxErrorSamples, neutronMaxErrorSampleLen)
 
 	for _, target := range targets {
-		targetOpts := opts
-		targetOpts.Target = target
-		resultCh, err := neutronExecuteStream(ctx, execEngine, hostIndex, targetOpts)
-		if errors.Is(err, scanengine.ErrNoNeutronTemplates) {
-			return nil, fmt.Errorf("neutron: no templates selected")
-		}
+		resultCh, err := neutronExecuteStream(ctx, execEngine, target, selected, flags.Concurrency, flags.RateLimit, flags.Debug)
 		if err != nil {
 			return nil, fmt.Errorf("neutron execute failed: %w", err)
 		}

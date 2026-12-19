@@ -135,6 +135,11 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	var scanned bool
 	var stats spraycore.RunnerStats
 	jsonOut := toolargs.BoolFlagEnabledWith(args, map[string]bool{"-j": true, "--json": true}, sprayValueFlags)
+	versionOut := toolargs.BoolFlagEnabledWith(args, map[string]bool{"--version": true}, sprayValueFlags)
+	logOut := execution.Stdout
+	if jsonOut && !debug && !versionOut {
+		logOut = execution.Stderr
+	}
 	if c.engine != nil {
 		c.engine.InstallResourceProvider()
 	}
@@ -187,12 +192,16 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 			stats = s
 		},
 	}
-	ensureSprayConfigDriver()
+	resetSprayConfigState()
 	if err := spraycore.RunWithArgs(ctx, withDefaultScannerFlags(args), runOpts); err != nil {
-		fmt.Fprint(execution.Stdout, buf.String())
+		if logOut != nil {
+			fmt.Fprint(logOut, buf.String())
+		}
 		return nil, fmt.Errorf("spray: %w", err)
 	}
-	fmt.Fprint(execution.Stdout, buf.String())
+	if logOut != nil {
+		fmt.Fprint(logOut, buf.String())
+	}
 	if scanned && hits.Load() == 0 {
 		summary := execution.Stdout
 		if jsonOut {
@@ -243,6 +252,11 @@ func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
 
 	args = injectSprayProxyURL(args, rt.ProxyURL)
 	jsonOut := toolargs.BoolFlagEnabledWith(args, map[string]bool{"-j": true, "--json": true}, sprayValueFlags)
+	versionOut := toolargs.BoolFlagEnabledWith(args, map[string]bool{"--version": true}, sprayValueFlags)
+	runOutput := os.Stdout
+	if jsonOut && !debug && !versionOut {
+		runOutput = os.Stderr
+	}
 
 	var (
 		outMu   sync.Mutex
@@ -251,7 +265,7 @@ func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
 		stats   spraycore.RunnerStats
 	)
 	runOpts := spraycore.RunOptions{
-		Output:        os.Stdout,
+		Output:        runOutput,
 		DefaultConfig: ".spray.yaml",
 		BeforePrepare: func(option *spraycore.Option) error {
 			if option != nil {
@@ -284,7 +298,7 @@ func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
 			stats = s
 		},
 	}
-	ensureSprayConfigDriver()
+	resetSprayConfigState()
 	if err := spraycore.RunWithArgs(ctx, withDefaultScannerFlags(args), runOpts); err != nil {
 		return fmt.Errorf("spray: %w", err)
 	}
@@ -398,10 +412,11 @@ var sprayExplicitInputFlags = map[string]bool{
 
 var sprayConfigDriverOnce sync.Once
 
-// ensureSprayConfigDriver registers gookit/config's YAML driver and "config"
+// resetSprayConfigState registers gookit/config's YAML driver and "config"
 // struct tag on the global singleton used by upstream spray/core.LoadConfig
-// (upstream only registers it in spray's package main init).
-func ensureSprayConfigDriver() {
+// (upstream only registers it in spray's package main init) and clears any
+// keys retained from prior in-process invocations.
+func resetSprayConfigState() {
 	sprayConfigDriverOnce.Do(func() {
 		gkcfg.WithOptions(func(opt *gkcfg.Options) {
 			opt.DecoderConfig.TagName = "config"
@@ -409,6 +424,7 @@ func ensureSprayConfigDriver() {
 		})
 		gkcfg.AddDriver(yamldrv.Driver)
 	})
+	gkcfg.Default().ClearData()
 }
 
 var sprayConfigFlags = map[string]bool{

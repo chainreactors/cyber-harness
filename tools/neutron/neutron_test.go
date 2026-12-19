@@ -7,6 +7,7 @@ import (
 	"fmt"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/tools/toolargs"
+	"github.com/chainreactors/fingers/alias"
 	"github.com/chainreactors/neutron/operators"
 	neutronhttp "github.com/chainreactors/neutron/protocols/http"
 	neutronnet "github.com/chainreactors/neutron/protocols/network"
@@ -583,5 +584,105 @@ func TestLocalResourceHandlerRoundTripsHexAndAliasTemplates(t *testing.T) {
 	}
 	if tlsTpl := byID["tls-alias"]; tlsTpl == nil || len(tlsTpl.RequestsSSL) != 1 {
 		t.Fatalf("tls-alias RequestsSSL count = %v, want 1 (must not duplicate)", tlsTpl)
+	}
+}
+
+func TestRunLocalFingerIndexAliasSinglePassAndTemplateFileNoDoubleCompile(t *testing.T) {
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		_, _ = w.Write([]byte("MATCH_INDEX_12"))
+	}))
+	defer srv.Close()
+
+	tplIdx := &templates.Template{
+		Id:      "idx-only-poc",
+		Fingers: []string{"openresty"},
+		Info:    templates.Info{Name: "Index Only", Severity: "high"},
+		RequestsHTTP: []*neutronhttp.Request{{
+			Method: "GET",
+			Path:   []string{"{{BaseURL}}"},
+			Operators: operators.Operators{
+				Matchers: []*operators.Matcher{{Type: "word", Words: []string{"MATCH_INDEX_12"}}},
+			},
+		}},
+	}
+	tplGeneric := &templates.Template{
+		Id:   "generic-poc",
+		Info: templates.Info{Name: "Generic", Severity: "info"},
+		RequestsHTTP: []*neutronhttp.Request{{
+			Method: "GET",
+			Path:   []string{"{{BaseURL}}"},
+			Operators: operators.Operators{
+				Matchers: []*operators.Matcher{{Type: "word", Words: []string{"MATCH_INDEX_12"}}},
+			},
+		}},
+	}
+
+	hostEng := newTestNeutronEngine(t, tplIdx, tplGeneric)
+	defer hostEng.Close()
+	al := &alias.Alias{Name: "nginx", Pocs: []string{"idx-only-poc"}}
+	al.Compile()
+	idx := association.NewIndex()
+	idx.Build([]*alias.Alias{al}, hostEng.Get())
+	cmd := New(hostEng, idx)
+
+	runLocal := func(args []string, dir string) (string, string, error) {
+		rt := coretool.NewLocalRuntime("neutron", args, "", "", nil, cmd.localResourceHandler(), nil, nil)
+		var out, errBuf bytes.Buffer
+		_, err := runNeutron(t.Context(), args, dir, "", nil, &out, &errBuf, nil, nil, nil, rt, nil)
+		return out.String(), errBuf.String(), err
+	}
+
+	// 1. --finger resolved via host association.Index alias must not be dropped in shim-local mode.
+	stdout, stderr, err := runLocal([]string{"-i", srv.URL, "--finger", "nginx", "-j"}, t.TempDir())
+	if err != nil {
+		t.Fatalf("local --finger nginx error = %v (stdout=%q stderr=%q)", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, `"template_id":"idx-only-poc"`) || !strings.Contains(stderr, "templates=1 executed=1 matched=1") {
+		t.Fatalf("local --finger nginx unexpected output: stdout=%q stderr=%q", stdout, stderr)
+	}
+
+	// 2. Without --finger, finger-bound templates are filtered on the first pass (summary.Templates == executed == 1)
+	// while --template-list still shows both templates.
+	stdout, stderr, err = runLocal([]string{"-i", srv.URL}, t.TempDir())
+	if err != nil {
+		t.Fatalf("local unfiltered error = %v (stdout=%q stderr=%q)", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "template=generic-poc") || !strings.Contains(stdout, "templates=1 executed=1 matched=1") {
+		t.Fatalf("local unfiltered unexpected output: stdout=%q stderr=%q", stdout, stderr)
+	}
+	listOut, _, listErr := runLocal([]string{"--template-list"}, t.TempDir())
+	if listErr != nil {
+		t.Fatalf("local --template-list error = %v", listErr)
+	}
+	if !strings.Contains(listOut, "generic-poc") || !strings.Contains(listOut, "idx-only-poc") {
+		t.Fatalf("local --template-list missing templates: %q", listOut)
+	}
+
+	// 3. Local -t file with encoding: hex ("3132" -> "12") must not be double-compiled in shim-local mode.
+	dir := t.TempDir()
+	hexPath := filepath.Join(dir, "hex.yaml")
+	hexYAML := `id: hex-local-file
+info:
+  name: Hex Local File
+  severity: low
+http:
+  - method: GET
+    path:
+      - '{{BaseURL}}'
+    matchers:
+      - type: word
+        encoding: hex
+        words:
+          - '3132'
+`
+	if err := os.WriteFile(hexPath, []byte(hexYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err = runLocal([]string{"-i", srv.URL, "-t", hexPath, "-j"}, dir)
+	if err != nil {
+		t.Fatalf("local -t hex.yaml error = %v (stdout=%q stderr=%q)", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, `"template_id":"hex-local-file"`) || !strings.Contains(stderr, "templates=1 executed=1 matched=1") {
+		t.Fatalf("local -t hex.yaml did not match (possible double-compile): stdout=%q stderr=%q", stdout, stderr)
 	}
 }

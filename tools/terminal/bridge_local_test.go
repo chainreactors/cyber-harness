@@ -442,10 +442,29 @@ func TestBridgeLocalGuardrailsResourcesArtifactsAndCancel(t *testing.T) {
 	completedMu.Lock()
 	completedErrs = nil
 	completedMu.Unlock()
-	coopCtx, coopCancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	coopCtx, coopCancel := context.WithCancel(t.Context())
 	defer coopCancel()
-	if _, err := bash.RunForeground(coopCtx, "local_io sleep_coop", Options{Timeout: 5 * time.Second}); err != nil {
+	var (
+		coopOutMu   sync.Mutex
+		coopOut     strings.Builder
+		coopStarted atomic.Bool
+	)
+	if _, err := bash.RunForeground(coopCtx, "local_io sleep_coop", Options{
+		Timeout: 5 * time.Second,
+		OnOutput: func(chunk []byte) {
+			coopOutMu.Lock()
+			coopOut.Write(chunk)
+			ready := strings.Contains(coopOut.String(), "READY")
+			coopOutMu.Unlock()
+			if ready && coopStarted.CompareAndSwap(false, true) {
+				coopCancel()
+			}
+		},
+	}); err != nil {
 		t.Fatal(err)
+	}
+	if !coopStarted.Load() {
+		t.Fatalf("sleep_coop never printed READY before exit")
 	}
 	completedMu.Lock()
 	var sawCanceled bool
@@ -461,13 +480,38 @@ func TestBridgeLocalGuardrailsResourcesArtifactsAndCancel(t *testing.T) {
 		t.Fatalf("expected context cancellation error in CommandCompleted, got %v", gotErrs)
 	}
 
-	// 8. Host timeout terminates even an unresponsive local runner cleanly.
-	started := time.Now()
-	tctx, tcancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	// 8. Host cancellation terminates even an unresponsive local runner cleanly.
+	tctx, tcancel := context.WithCancel(t.Context())
 	defer tcancel()
-	if _, err := bash.RunForeground(tctx, "local_io sleep_stuck", Options{Timeout: 5 * time.Second}); err != nil {
+	var (
+		stuckOutMu    sync.Mutex
+		stuckOut      strings.Builder
+		cancelStarted time.Time
+		stuckCanceled atomic.Bool
+	)
+	if _, err := bash.RunForeground(tctx, "local_io sleep_stuck", Options{
+		Timeout: 5 * time.Second,
+		OnOutput: func(chunk []byte) {
+			stuckOutMu.Lock()
+			stuckOut.Write(chunk)
+			ready := strings.Contains(stuckOut.String(), "STUCK")
+			stuckOutMu.Unlock()
+			if ready && stuckCanceled.CompareAndSwap(false, true) {
+				stuckOutMu.Lock()
+				cancelStarted = time.Now()
+				stuckOutMu.Unlock()
+				tcancel()
+			}
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
+	if !stuckCanceled.Load() {
+		t.Fatal("sleep_stuck never printed STUCK before exit")
+	}
+	stuckOutMu.Lock()
+	started := cancelStarted
+	stuckOutMu.Unlock()
 	if elapsed := time.Since(started); elapsed > 3*time.Second {
 		t.Fatalf("stuck local runner took %s to cancel", elapsed)
 	}
