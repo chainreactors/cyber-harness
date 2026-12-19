@@ -118,6 +118,20 @@ emit_link_env() {
   printf '%s\n' "CGO_LDFLAGS=${CGO_LDFLAGS}"
 }
 
+download_file() {
+  local url="$1" dest="$2" code
+  code="$(curl --silent --show-error --location --connect-timeout 20 --speed-time 30 --speed-limit 1024 \
+    --retry 5 --retry-delay 2 --write-out '%{http_code}' -o "${dest}" "${url}")" || return 1
+  if [[ "${code}" == 404 ]]; then
+    echo "${SDK_FAMILY} native SDK release ${SDK_RELEASE} (${SDK_ARCHIVE}) not found at ${url} (HTTP 404); see docs/record.md" >&2
+    return 1
+  fi
+  if [[ "${code}" != 000 && ! "${code}" =~ ^2[0-9][0-9]$ ]]; then
+    echo "failed to download ${url} (HTTP ${code})" >&2
+    return 1
+  fi
+}
+
 fetch_sdk() {
   local prefix stamp tmp stage backup cleanup_cmd
   prefix="${SDK_PREFIX}"
@@ -148,10 +162,8 @@ fetch_sdk() {
   trap "${cleanup_cmd}" EXIT
 
   echo "downloading ${SDK_FAMILY} native SDK ${SDK_ARCHIVE}"
-  curl --fail --location --connect-timeout 20 --speed-time 30 --speed-limit 1024 \
-    --retry 5 --retry-delay 2 --retry-all-errors "${base_url}/${SDK_ARCHIVE}" -o "${tmp}/${SDK_ARCHIVE}"
-  curl --fail --location --connect-timeout 20 --speed-time 30 --speed-limit 1024 \
-    --retry 5 --retry-delay 2 --retry-all-errors "${base_url}/${SDK_ARCHIVE}.sha256" -o "${tmp}/${SDK_ARCHIVE}.sha256"
+  download_file "${base_url}/${SDK_ARCHIVE}" "${tmp}/${SDK_ARCHIVE}"
+  download_file "${base_url}/${SDK_ARCHIVE}.sha256" "${tmp}/${SDK_ARCHIVE}.sha256"
   if command -v sha256sum >/dev/null 2>&1; then
     (cd "${tmp}" && sha256sum --check "${SDK_ARCHIVE}.sha256")
   elif command -v shasum >/dev/null 2>&1; then

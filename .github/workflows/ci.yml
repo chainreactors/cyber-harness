@@ -118,7 +118,9 @@ jobs:
       # .github/native/versions.env has no release or the SDK's record_ffi.h
       # no longer matches exts/record.
       - name: Link the record edition against the pinned native SDK
-        run: make record RECORD_BIN="$RUNNER_TEMP/cyber-scan-record"
+        run: |
+          make record RECORD_BIN="$RUNNER_TEMP/cyber-scan-record"
+          .github/native/sdk.sh fetch record linux arm64
 
       - name: Run go vet
         run: go vet ./...
@@ -258,6 +260,13 @@ jobs:
         run: go test -count=1 -tags "$env:STANDARD_TAGS" ./cmd/cyber-scan
         env:
           CGO_ENABLED: "1"
+
+      - name: Link the record edition against the pinned native SDK on Windows
+        shell: bash
+        run: |
+          .github/native/sdk.sh fetch record windows amd64
+          export "$(.github/native/sdk.sh env record windows amd64)"
+          CGO_ENABLED="$RECORD_CGO" go build -tags "$RECORD_TAGS" -o "$RUNNER_TEMP/cyber-scan-record.exe" ./cmd/cyber-scan
 
   scanner-functional:
     runs-on: ubuntu-22.04
