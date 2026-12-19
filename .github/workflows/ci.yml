@@ -141,6 +141,16 @@ jobs:
           CGO_ENABLED=0 go build -tags "$STANDARD_TAGS" -o /dev/null ./cmd/cyber-scan
           CGO_ENABLED=1 go build -tags "$STANDARD_TAGS" -o /dev/null ./cmd/cyber-scan
 
+      # The recorder SDK is published by chainreactors/native, not built here.
+      # Linking the record edition fails when the pin in
+      # .github/native/versions.env has no release or the SDK's record_ffi.h
+      # no longer matches exts/record.
+      - name: Link the record edition against the pinned native SDK
+        run: |
+          bash .github/native/sdk.sh fetch record linux amd64
+          export "$(bash .github/native/sdk.sh env record linux amd64)"
+          CGO_ENABLED="$RECORD_CGO" go build -tags "$RECORD_TAGS" -o /dev/null ./cmd/cyber-scan
+
       - name: Run go vet
         run: go vet ./...
 
