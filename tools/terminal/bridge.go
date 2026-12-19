@@ -52,6 +52,7 @@ const (
 	bridgeMaxFrameSize    = 64 << 20
 	maxRetainedShimDirs   = 32
 	staleShimDirMinAge    = 10 * time.Minute
+	shimTargetFile        = ".target"
 	bridgeHandshakeBudget = 5 * time.Second
 )
 
@@ -799,6 +800,9 @@ func (b *CommandBridge) Sync(names []string) (string, error) {
 	if err := ensureSecureDir(dir); err != nil {
 		return "", fmt.Errorf("create shim dir: %w", err)
 	}
+	if err := writeShimTarget(dir, b.exePath); err != nil {
+		return "", fmt.Errorf("record shim target: %w", err)
+	}
 	for _, name := range filtered {
 		if err := linkShim(b.exePath, dir, name); err != nil {
 			return "", fmt.Errorf("link shim %s: %w", name, err)
@@ -806,7 +810,7 @@ func (b *CommandBridge) Sync(names []string) (string, error) {
 	}
 	now := time.Now()
 	_ = os.Chtimes(dir, now, now)
-	pruneShimDirs(base, key)
+	pruneOldDirs(base, key, isStaleShimDir)
 	b.binDir = dir
 	b.syncedKey = key
 	return dir, nil
@@ -1409,12 +1413,71 @@ func shimsPresent(dir string, names []string) bool {
 	if err != nil || !info.IsDir() {
 		return false
 	}
+	if _, err := os.Stat(filepath.Join(dir, shimTargetFile)); err != nil {
+		return false
+	}
 	for _, name := range names {
 		if _, err := os.Lstat(filepath.Join(dir, shimFileName(name))); err != nil {
 			return false
 		}
 	}
 	return true
+}
+
+func writeShimTarget(dir, exePath string) error {
+	targetPath := filepath.Join(dir, shimTargetFile)
+	if existing, err := os.ReadFile(targetPath); err == nil && string(existing) == exePath {
+		return nil
+	}
+	tmp := filepath.Join(dir, fmt.Sprintf(".target.%d.%s.tmp", os.Getpid(), randomHex(4)))
+	if err := os.WriteFile(tmp, []byte(exePath), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, targetPath); err != nil {
+		_ = os.Remove(tmp)
+		if existing, rerr := os.ReadFile(targetPath); rerr == nil && string(existing) == exePath {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// isStaleShimDir reports whether dir belongs to an executable that has been
+// deleted or replaced, or is a legacy shim directory without a target marker
+// older than staleShimDirMinAge.
+func isStaleShimDir(dir string) bool {
+	raw, err := os.ReadFile(filepath.Join(dir, shimTargetFile))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		info, serr := os.Stat(dir)
+		return serr == nil && time.Since(info.ModTime()) >= staleShimDirMinAge
+	}
+	exePath := string(raw)
+	if exePath == "" {
+		return false
+	}
+	exeInfo, err := os.Stat(exePath)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		shimInfo, serr := os.Stat(filepath.Join(dir, entry.Name()))
+		if serr != nil {
+			return errors.Is(serr, os.ErrNotExist)
+		}
+		return !os.SameFile(exeInfo, shimInfo)
+	}
+	return false
 }
 
 func sameFilePath(a, b string) bool {
