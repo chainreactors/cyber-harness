@@ -2,7 +2,6 @@
 
 GO ?= go
 BASH ?= $(dir $(shell command -v sh))bash
-PROJECT_ROOT := $(shell pwd -W 2>/dev/null || pwd)
 
 WEB_DIR ?= web/frontend
 WEB_ADDR ?= 127.0.0.1:8080
@@ -52,65 +51,36 @@ include editions.env
 BUILD_FLAGS := -trimpath -buildvcs=false
 GO_LDFLAGS ?= -s -w
 
-# `emptytemplates`/`noembed` keep the resource templates outside the binary.
-# EMBED=1 drops both and generates them into the tree first, which is the only
-# difference between an embedded and a non-embedded build.
-RESOURCE_TAGS := emptytemplates noembed
-EMBED ?= 0
-
+# `emptytemplates`/`noembed` make dependencies load their resource templates at
+# runtime. EMBED=1 drops both so the templates are compiled in.
 ifeq ($(EMBED),1)
-EMBED_PREREQ := embed-resources
+RESOURCE_TAGS := emptytemplates noembed
 STANDARD_TAGS := $(filter-out $(RESOURCE_TAGS),$(STANDARD_TAGS))
 FULL_TAGS := $(filter-out $(RESOURCE_TAGS),$(FULL_TAGS))
 RECORD_TAGS := $(filter-out $(RESOURCE_TAGS),$(RECORD_TAGS))
-else
-EMBED_PREREQ :=
 endif
 
-# Tool payloads are independent of scanner template embedding.
-ARSENAL_EMBED ?= 0
+# ARSENAL_EMBED=1 downloads the tools a bundle selects and compiles them in.
+# Default builds use the committed bundle_spec_generated.go metadata, which
+# `go generate` refreshes and TestArsenalMetadataCurrent keeps current.
 ARSENAL_CONFIG ?= cmd/cyber-scan/bundle.yaml
 AUDIT_ARSENAL_CONFIG ?= cmd/audit/bundle.yaml
-ARSENAL_GOOS := $(shell $(GO) env GOOS)
-ARSENAL_GOARCH := $(shell $(GO) env GOARCH)
 ifeq ($(ARSENAL_EMBED),1)
-EMBED_PREREQ += embed-arsenal
+ARSENAL_PREREQ := embed-arsenal
+AUDIT_PREREQ := embed-audit
 STANDARD_TAGS += arsenal_embed
 RECORD_TAGS += arsenal_embed
-AUDIT_PREREQ := embed-audit
 AUDIT_TAGS := arsenal_embed
-else
-EMBED_PREREQ += arsenal-spec
-AUDIT_PREREQ := audit-arsenal-spec
 endif
 
-ifeq ($(WINDOWS),1)
-NATIVE_OS := windows
-else ifeq ($(UNAME_S),Linux)
-NATIVE_OS := linux
-else ifeq ($(UNAME_S),Darwin)
-NATIVE_OS := darwin
-else
-NATIVE_OS := unsupported
-endif
+# crtm-bundle runs on the host; GOOS/GOARCH in the environment pick the target.
+CRTM_BUNDLE = GOOS=$$($(GO) env GOHOSTOS) GOARCH=$$($(GO) env GOHOSTARCH) $(GO) run github.com/chainreactors/crtm/cmd/crtm-bundle -target "$$($(GO) env GOOS)/$$($(GO) env GOARCH)"
 
-# The recorder SDK is prebuilt and published by chainreactors/native. This
-# target only downloads, verifies, and unpacks it through .github/native/sdk.sh.
-RECORD_ARCH ?= $(shell $(GO) env GOARCH)
+# The recorder SDK is published by chainreactors/native. sdk.sh detects the
+# platform, downloads and verifies the SDK, and prints its link environment.
+SDK := "$(BASH)" .github/native/sdk.sh
 
-ifeq ($(NATIVE_OS),windows)
-RECORD_PLATFORM := windows
-RECORD_EXTRA_LDFLAGS := -static -static-libgcc
-else ifeq ($(NATIVE_OS),linux)
-RECORD_PLATFORM := linux
-RECORD_EXTRA_LDFLAGS :=
-else
-RECORD_PLATFORM := unsupported
-endif
-RECORD_PREFIX := $(if $(CYBER_RECORD_PREFIX),$(CYBER_RECORD_PREFIX),$(PROJECT_ROOT)/.cache/native/record/$(RECORD_PLATFORM)_$(RECORD_ARCH))
-RECORD_BUILD_ENV := CGO_LDFLAGS="-L$(RECORD_PREFIX)/lib $(RECORD_EXTRA_LDFLAGS)"
-
-.PHONY: help prepare frontend proto-gen standard agent full record record-native web-build web-run web all clean harness harness-llm check-architecture embed-resources ldflags
+.PHONY: help frontend proto-gen standard agent audit full record record-native embed-arsenal embed-audit web all clean harness harness-llm
 
 help:
 	@echo "cyber-scan build targets:"
@@ -126,12 +96,10 @@ help:
 	@echo "  make proto-gen        Regenerate all AOP and Cyber protobuf bindings"
 	@echo "  make harness          Run user scenarios against the real application process"
 	@echo "  make harness-llm      Run real LLM scenarios (requires explicit credentials)"
-	@echo "  make check-architecture  Run static repository and dependency guards"
-	@echo "  make ldflags          Print the -ldflags the build targets use"
 	@echo "  make all              Build cyber-scan, agent and cyber-harness"
 	@echo ""
 	@echo "Variables:"
-	@echo "  EMBED=1               Generate and embed resources instead of loading them"
+	@echo "  EMBED=1               Compile resource templates in instead of loading them"
 	@echo "  ARSENAL_EMBED=1       Embed tools selected by ARSENAL_CONFIG"
 	@echo "  BIN_DIR=path          Binary output directory (default: $(BIN_DIR))"
 	@echo "  WEB_ADDR=host:port    Web listen address (default: $(WEB_ADDR))"
@@ -143,39 +111,15 @@ harness:
 harness-llm:
 	$(GO) test -tags live_llm -run '^TestLiveLLM' -count=1 -v -timeout 8m ./cmd/harness/...
 
-.PHONY: harness-llm-ioa
-harness-llm-ioa:
-	$(GO) test -tags live_llm -run '^TestLiveLLMMultiAgentIOAThreadAndIsolation$$' -count=1 -v -timeout 5m ./cmd/harness/...
+embed-arsenal:
+	$(CRTM_BUNDLE) -config "$(ARSENAL_CONFIG)" -output cmd/cyber-scan -package main
 
-.PHONY: harness-llm-subagent
-harness-llm-subagent:
-	$(GO) test -tags live_llm -run '^TestLiveLLMParentDelegatesIOASiblings$$' -count=1 -v -timeout 5m ./cmd/harness/...
+embed-audit:
+	$(CRTM_BUNDLE) -config "$(AUDIT_ARSENAL_CONFIG)" -output cmd/audit/internal/toolchain -package toolchain
 
-check-architecture:
-	$(GO) test -count=1 ./core/extension ./core/registry ./exts
-
-prepare:
-	mkdir -p "$(BIN_DIR)"
-
-# Only reachable through EMBED=1, which also strips the tags that would
-# otherwise keep these resources external.
-embed-resources:
-	$(GO) generate ./tools/resources ./tools/proton/resources
-
-.PHONY: embed-arsenal arsenal-spec
-embed-arsenal arsenal-spec:
-	GOOS=$(shell $(GO) env GOHOSTOS) GOARCH=$(shell $(GO) env GOHOSTARCH) $(GO) run github.com/chainreactors/crtm/cmd/crtm-bundle -config "$(ARSENAL_CONFIG)" -target "$(ARSENAL_GOOS)/$(ARSENAL_GOARCH)" -output cmd/cyber-scan -package main $(if $(filter arsenal-spec,$@),-metadata-only)
-
-.PHONY: audit embed-audit audit-arsenal-spec
-embed-audit audit-arsenal-spec:
-	GOOS=$(shell $(GO) env GOHOSTOS) GOARCH=$(shell $(GO) env GOHOSTARCH) $(GO) run github.com/chainreactors/crtm/cmd/crtm-bundle -config "$(AUDIT_ARSENAL_CONFIG)" -target "$(ARSENAL_GOOS)/$(ARSENAL_GOARCH)" -output cmd/audit/internal/toolchain -package toolchain $(if $(filter audit-arsenal-spec,$@),-metadata-only)
-
-audit: $(AUDIT_PREREQ) prepare
+audit: $(AUDIT_PREREQ)
 	CGO_ENABLED=0 GOWORK=off $(GO) -C cmd/audit build $(BUILD_FLAGS) -ldflags "$(GO_LDFLAGS)" -tags "$(AUDIT_TAGS)" -o "$(abspath $(AUDIT_BIN))" .
 	@echo "Built audit: $(AUDIT_BIN)"
-
-ldflags:
-	@echo "$(GO_LDFLAGS)"
 
 proto-gen:
 	$(GO) run ./cmd/gen
@@ -183,42 +127,25 @@ proto-gen:
 frontend:
 	$(NPM) --prefix "$(WEB_DIR)" run build
 
-standard: $(EMBED_PREREQ) prepare
+standard: $(ARSENAL_PREREQ)
 	CGO_ENABLED=$(STANDARD_CGO) $(GO) build $(BUILD_FLAGS) -ldflags "$(GO_LDFLAGS)" -tags "$(STANDARD_TAGS)" -o "$(STANDARD_BIN)" ./cmd/cyber-scan
 	@echo "Built standard edition: $(STANDARD_BIN)"
 
-agent: prepare
+agent:
 	CGO_ENABLED=0 $(GO) build $(BUILD_FLAGS) -ldflags "$(GO_LDFLAGS)" -o "$(AGENT_BIN)" ./cmd/agent
 	@echo "Built minimal agent: $(AGENT_BIN)"
 
 # The Web Hub embeds web/static; execution nodes do not.
-record-native:
-ifeq ($(RECORD_PLATFORM),unsupported)
-	@echo "record native backend is not supported on this platform" >&2
-	@exit 1
-else
-	"$(BASH)" ".github/native/sdk.sh" fetch record "$(RECORD_PLATFORM)" "$(RECORD_ARCH)"
-endif
-
-full: frontend prepare
+full: frontend
 	CGO_ENABLED=$(FULL_CGO) $(GO) build $(BUILD_FLAGS) -ldflags "$(GO_LDFLAGS)" -tags "$(FULL_TAGS)" -o "$(FULL_BIN)" ./cmd/cyber-harness
 	@echo "Built Web Hub: $(FULL_BIN)"
 
-ifeq ($(RECORD_PLATFORM),unsupported)
-record:
-	@echo "record native backend is not supported on this platform" >&2
-	@exit 1
-else
-# `record-native` installs the only SDK this edition needs.
-record: $(EMBED_PREREQ) record-native prepare
-	$(RECORD_BUILD_ENV) CGO_ENABLED=$(RECORD_CGO) $(GO) build $(BUILD_FLAGS) -ldflags "$(GO_LDFLAGS)" -tags "$(RECORD_TAGS)" -o "$(RECORD_BIN)" ./cmd/cyber-scan
+record-native:
+	$(SDK) fetch record
+
+record: $(ARSENAL_PREREQ) record-native
+	export "$$($(SDK) env record)" && CGO_ENABLED=$(RECORD_CGO) $(GO) build $(BUILD_FLAGS) -ldflags "$(GO_LDFLAGS)" -tags "$(RECORD_TAGS)" -o "$(RECORD_BIN)" ./cmd/cyber-scan
 	@echo "Built record-enabled edition: $(RECORD_BIN)"
-endif
-
-web-build: full
-
-web-run:
-	"$(FULL_BIN)" --addr "$(WEB_ADDR)" $(if $(strip $(WEB_TOKEN)),--token "$(WEB_TOKEN)",)
 
 web: full
 	"$(FULL_BIN)" --addr "$(WEB_ADDR)" $(if $(strip $(WEB_TOKEN)),--token "$(WEB_TOKEN)",)
@@ -226,4 +153,4 @@ web: full
 all: standard agent full
 
 clean:
-	rm -f "$(STANDARD_BIN)" "$(FULL_BIN)" "$(RECORD_BIN)" "$(AGENT_BIN)"
+	rm -f "$(STANDARD_BIN)" "$(FULL_BIN)" "$(RECORD_BIN)" "$(AGENT_BIN)" "$(AUDIT_BIN)"

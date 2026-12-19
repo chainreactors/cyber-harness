@@ -26,7 +26,6 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: ${{ env.ACT != 'true' }}
 
       - name: Load the build editions
         run: grep -Ev '^[[:space:]]*(#|$)' editions.env >> "$GITHUB_ENV"
@@ -50,7 +49,6 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: ${{ env.ACT != 'true' }}
 
       - name: Repeat agent and runner concurrency tests
         run: |

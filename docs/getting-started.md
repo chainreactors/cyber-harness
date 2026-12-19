@@ -34,7 +34,7 @@ make
 # 可选：make agent / make full
 ```
 
-`make` 默认构建 cyber-scan 扫描节点，无需前端。`make full` 与 `make web-build` 需要 Node.js/npm（CI 使用 Node.js 22）；先执行 `npm --prefix web/frontend ci` 安装依赖，再构建。`make agent` 与 `make audit` 无需前端。产物位于 `bin/`，Windows 下追加 `.exe`；这些目标使用 `CGO_ENABLED=0`，原生录屏构建才需要 CGO 工具链。完整构建入口和[自定义最小应用](../README_CN.md#自定义最小应用)见 [README](../README_CN.md#构建与嵌入)。构建标签由 [editions.env](../editions.env) 管理，资源内嵌策略见 [Makefile](../Makefile)。
+`make` 默认构建 cyber-scan 扫描节点，无需前端。`make full` 需要 Node.js/npm（CI 使用 Node.js 22），构建前先按 [README](../README_CN.md#构建源码发行版) 安装前端依赖。`make agent` 与 `make audit` 无需前端。产物位于 `bin/`，Windows 下追加 `.exe`；这些目标使用 `CGO_ENABLED=0`，原生录屏构建才需要 CGO 工具链。完整构建入口和[自定义最小应用](../README_CN.md#自定义最小应用)见 [README](../README_CN.md#构建与嵌入)。构建标签由 [editions.env](../editions.env) 管理，资源内嵌策略见 [Makefile](../Makefile)。
 
 ## 2. 配置模型
 
