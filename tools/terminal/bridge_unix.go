@@ -213,37 +213,6 @@ func linkShim(exePath, dir, name string) error {
 	return nil
 }
 
-func pruneShimDirs(base, keepKey string) {
-	pruneOldDirs(base, keepKey, isDanglingShimDir)
-}
-
-func isDanglingShimDir(dir string) bool {
-	dirInfo, err := os.Stat(dir)
-	if err != nil || time.Since(dirInfo.ModTime()) < time.Minute {
-		return false
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) == 0 {
-		return false
-	}
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		full := filepath.Join(dir, entry.Name())
-		linfo, lerr := os.Lstat(full)
-		if lerr != nil || linfo.Mode()&os.ModeSymlink == 0 {
-			continue
-		}
-		_, serr := os.Stat(full)
-		if serr == nil {
-			return false
-		}
-		return errors.Is(serr, os.ErrNotExist)
-	}
-	return false
-}
-
 func isShimInvocation(binDir string) (string, bool) {
 	if len(os.Args) == 0 || os.Args[0] == "" {
 		return "", false

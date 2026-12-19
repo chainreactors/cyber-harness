@@ -635,3 +635,105 @@ func TestBridgeBurstConcurrencyAndDynamicRegistry(t *testing.T) {
 		t.Fatal("retracted command still succeeded")
 	}
 }
+
+func TestPruneOldDirsReclaimsDeletedReplacedAndLegacyShimDirs(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, "shims")
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an ephemeral go-build test binary owning two shim directories.
+	orphanParent := filepath.Join(root, "go-build-ephemeral")
+	if err := os.MkdirAll(orphanParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orphanExe := filepath.Join(orphanParent, "pkg.test.exe")
+	if err := os.WriteFile(orphanExe, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	replacedExe := filepath.Join(root, "cyber-scan.exe")
+	if err := os.WriteFile(replacedExe, []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	liveExe := filepath.Join(root, "live.exe")
+	if err := os.WriteFile(liveExe, []byte("live"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	makeShimDir := func(name, exe string, cmds ...string) string {
+		t.Helper()
+		dir := filepath.Join(base, name)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeShimTarget(dir, exe); err != nil {
+			t.Fatal(err)
+		}
+		for _, cmd := range cmds {
+			if err := linkShim(exe, dir, cmd); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+
+	dirOrphanA := makeShimDir("orphan-a", orphanExe, "gogo", "spray")
+	dirOrphanB := makeShimDir("orphan-b", orphanExe, "gogo")
+	dirReplaced := makeShimDir("replaced", replacedExe, "gogo")
+	dirLive := makeShimDir("live", liveExe, "curl")
+	dirKeep := makeShimDir("keep", orphanExe, "scan")
+
+	dirLegacyFresh := filepath.Join(base, "legacy-fresh")
+	dirLegacyOld := filepath.Join(base, "legacy-old")
+	for _, dir := range []string{dirLegacyFresh, dirLegacyOld} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Now().Add(-staleShimDirMinAge - time.Minute)
+	if err := os.Chtimes(dirLegacyOld, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	// While all source executables exist and match, only the expired legacy dir is removed.
+	pruneOldDirs(base, "keep", isStaleShimDir)
+	for _, dir := range []string{dirOrphanA, dirOrphanB, dirReplaced, dirLive, dirKeep, dirLegacyFresh} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("live dir %s was removed prematurely: %v", filepath.Base(dir), err)
+		}
+	}
+	if _, err := os.Stat(dirLegacyOld); !os.IsNotExist(err) {
+		t.Fatalf("expired legacy dir was not removed (err=%v)", err)
+	}
+
+	// Deleting the ephemeral binary (including its parent dir) reclaims all sibling shim dirs immediately,
+	// while keepKey is always preserved.
+	if err := os.RemoveAll(orphanParent); err != nil {
+		t.Fatal(err)
+	}
+	// Replacing replacedExe with a new file makes hardlink shims point to the old inode.
+	if err := os.Remove(replacedExe); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replacedExe, []byte("v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pruneOldDirs(base, "keep", isStaleShimDir)
+	for _, dir := range []string{dirOrphanA, dirOrphanB} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("orphan dir %s was not removed (err=%v)", filepath.Base(dir), err)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if _, err := os.Stat(dirReplaced); !os.IsNotExist(err) {
+			t.Fatalf("replaced-binary hardlink dir was not removed (err=%v)", err)
+		}
+	}
+	for _, dir := range []string{dirLive, dirKeep, dirLegacyFresh} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("dir %s should have survived: %v", filepath.Base(dir), err)
+		}
+	}
+}

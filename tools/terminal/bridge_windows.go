@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -124,75 +123,6 @@ func moveReplaceWindows(src, dst string) error {
 		return err
 	}
 	return windows.MoveFileEx(srcPtr, dstPtr, windows.MOVEFILE_REPLACE_EXISTING)
-}
-
-func pruneShimDirs(base, keepKey string) {
-	var removeIf func(string) bool
-	if strings.EqualFold(filepath.Base(base), "cyber-test-shims") {
-		removeIf = isOrphanTestShimDir
-	}
-	pruneOldDirs(base, keepKey, removeIf)
-}
-
-// isOrphanTestShimDir detects ephemeral test shim directories whose original
-// *.test.exe binary has already been deleted (dangling symlinks, or hardlinks
-// whose total link count no longer exceeds the entries inside dir).
-func isOrphanTestShimDir(dir string) bool {
-	dirInfo, err := os.Stat(dir)
-	if err != nil || time.Since(dirInfo.ModTime()) < time.Minute {
-		return false
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) == 0 {
-		return false
-	}
-	var firstHardlink string
-	hardlinkCount := uint32(0)
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".exe") {
-			continue
-		}
-		full := filepath.Join(dir, name)
-		linfo, lerr := os.Lstat(full)
-		if lerr != nil {
-			continue
-		}
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			// Symlink shim: orphan iff its target binary no longer exists.
-			_, serr := os.Stat(full)
-			return errors.Is(serr, os.ErrNotExist)
-		}
-		hardlinkCount++
-		if firstHardlink == "" {
-			firstHardlink = full
-		}
-	}
-	if hardlinkCount == 0 {
-		return false
-	}
-	pathPtr, err := windows.UTF16PtrFromString(firstHardlink)
-	if err != nil {
-		return false
-	}
-	h, err := windows.CreateFile(
-		pathPtr,
-		0,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil,
-		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL,
-		0,
-	)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = windows.CloseHandle(h) }()
-	var fi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
-		return false
-	}
-	return fi.NumberOfLinks <= hardlinkCount
 }
 
 func isShimInvocation(binDir string) (string, bool) {
