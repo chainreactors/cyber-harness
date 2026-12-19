@@ -3,8 +3,10 @@ package curl
 import (
 	"context"
 	"fmt"
+	"os"
 
 	aop "github.com/chainreactors/cyber/aop"
+	toolpb "github.com/chainreactors/cyber/aop/tool"
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/tools/toolargs"
@@ -18,6 +20,7 @@ import (
 // instead of announcing itself as a scanner.
 type Command struct {
 	toolargs.Base
+	onArtifact func(ctx context.Context, target string, summary any)
 }
 
 // compatibilityVersion is intentionally explicit instead of inheriting the
@@ -126,6 +129,16 @@ func (c *Command) QuickReference() string {
 // builtin runs in-process and does not inherit them from os.Environ).
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("curl", &err)
+	if sess := coretool.LocalSessionFromContext(ctx); sess != nil && sess.Supports("curl") {
+		egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
+		return nil, sess.RunLocal(ctx, coretool.LocalSpec{
+			Command:    "curl",
+			Args:       execution.Args,
+			ProxyURL:   egress.ProxyURL,
+			CAPath:     egress.CAPath,
+			OnArtifact: c.LocalArtifactHandler(),
+		})
+	}
 
 	req, err := Parse(execution.Args)
 	if err != nil {
@@ -138,4 +151,23 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 
 	workDir := c.ExecutionDir(ctx, execution.Dir)
 	return nil, c.do(ctx, req, coretool.ResolveExecutionEgress(execution, c.Proxy), workDir, execution.Stdin, execution.Stdout, execution.Stderr)
+}
+
+// RunLocal executes curl natively inside the shim OS subprocess using host-
+// authorized MITM hub egress while preserving native OS pipes, /dev/fd/N, and CWD.
+func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
+	c := New()
+	c.onArtifact = func(_ context.Context, target string, summary any) {
+		toolargs.EmitLocalArtifact(rt, "spray", toolpb.ArtifactKindWeb, target, summary)
+	}
+	req, err := Parse(rt.Args)
+	if err != nil {
+		return err
+	}
+	if req.Version {
+		_, err := fmt.Fprintln(os.Stdout, compatibilityVersion)
+		return err
+	}
+	workDir, _ := os.Getwd()
+	return c.do(ctx, req, coretool.Egress{ProxyURL: rt.ProxyURL, CAPath: rt.CAPath}, workDir, os.Stdin, os.Stdout, os.Stderr)
 }

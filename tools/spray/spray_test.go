@@ -3,6 +3,7 @@ package spray
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -345,7 +347,7 @@ func TestSprayFDAllowlistAndHelpValueBoundary(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	for _, badArgs := range [][]string{
 		{"-u", "http://127.0.0.1:1", "-d", fmt.Sprintf("/dev/fd/%d", r.Fd())},
 		{"-u", "http://127.0.0.1:1", "-f", "/dev/stdout"},
@@ -355,7 +357,96 @@ func TestSprayFDAllowlistAndHelpValueBoundary(t *testing.T) {
 	} {
 		var out bytes.Buffer
 		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: t.TempDir(), Stdout: &out, Stderr: &out}); err == nil {
-			t.Fatalf("spray %v succeeded under WithAllowedFDs guard", badArgs)
+			t.Fatalf("spray %v succeeded under host-bridge guard", badArgs)
+		}
+	}
+}
+
+func TestSprayConfigStreamMaterializesWithYAMLSuffix(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		lastHeader string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastHeader = r.Header.Get("X-Spray-Cfg")
+		mu.Unlock()
+		_, _ = w.Write([]byte("<html><title>ConfigStreamOK</title></html>"))
+	}))
+	defer srv.Close()
+
+	assertPureJSONLines := func(t *testing.T, raw string) {
+		t.Helper()
+		lines := 0
+		for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			lines++
+			if !json.Valid([]byte(line)) {
+				t.Fatalf("spray -j stdout contains non-JSON line: %q (full stdout=%q)", line, raw)
+			}
+		}
+		if lines == 0 {
+			t.Fatalf("expected at least one JSON line on stdout, got %q", raw)
+		}
+	}
+
+	cmd := New(nil)
+	var stdout, stderr bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-c", "-", "-u", srv.URL, "-j"},
+		Dir:    t.TempDir(),
+		Stdin:  strings.NewReader("request:\n  headers:\n    - \"X-Spray-Cfg: call-1\"\n"),
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("spray -c - error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	assertPureJSONLines(t, stdout.String())
+	if !strings.Contains(stdout.String(), "ConfigStreamOK") {
+		t.Fatalf("spray -c - missing title in stdout:\n%s", stdout.String())
+	}
+	mu.Lock()
+	gotHeader1 := lastHeader
+	mu.Unlock()
+	if gotHeader1 != "call-1" {
+		t.Fatalf("spray call 1 X-Spray-Cfg = %q, want %q", gotHeader1, "call-1")
+	}
+
+	// Subsequent invocation with a clean config must not inherit headers from the prior run.
+	stdout.Reset()
+	stderr.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-c", "-", "-u", srv.URL, "-j"},
+		Dir:    t.TempDir(),
+		Stdin:  strings.NewReader("misc:\n  thread: 1\n"),
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("spray call 2 -c - error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	assertPureJSONLines(t, stdout.String())
+	mu.Lock()
+	gotHeader2 := lastHeader
+	mu.Unlock()
+	if gotHeader2 != "" {
+		t.Fatalf("spray call 2 leaked X-Spray-Cfg=%q from previous invocation", gotHeader2)
+	}
+
+	// Host-bridge mode still rejects /dev/fd/N passed to -c.
+	if r, w, err := os.Pipe(); err == nil {
+		defer r.Close()
+		defer w.Close()
+		stdout.Reset()
+		stderr.Reset()
+		if _, err := cmd.Run(toolargs.WithHostBridge(t.Context()), &coretool.Execution{
+			Args:   []string{"-c", fmt.Sprintf("/dev/fd/%d", r.Fd()), "-u", srv.URL},
+			Dir:    t.TempDir(),
+			Stdout: &stdout,
+			Stderr: &stderr,
+		}); err == nil {
+			t.Fatal("spray -c /dev/fd/N succeeded under host-bridge guard")
 		}
 	}
 }

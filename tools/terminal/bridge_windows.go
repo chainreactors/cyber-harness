@@ -15,8 +15,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var errFDPassingUnsupported = errors.New("fd passing requires unix domain socket")
-
 func shimFileName(name string) string { return name + ".exe" }
 
 func isBrokenPipeErr(err error) bool {
@@ -38,13 +36,6 @@ func listenBridge() (net.Listener, string, func(), error) {
 func dialBridge(addr string) (net.Conn, error) {
 	return dialBridgeLoopback(addr)
 }
-
-func supportsFDPassing(net.Conn) bool                             { return false }
-func collectShimFDs([]string) ([]int, []fdPatch)                  { return nil, nil }
-func sendShimFDs(net.Conn, []int) error                           { return errFDPassingUnsupported }
-func recvShimFDs(net.Conn, int) ([]int, error)                    { return nil, errFDPassingUnsupported }
-func applyFDPatches(args []string, _ []fdPatch, _ []int) []string { return args }
-func closeFDs([]int)                                              {}
 
 func userCacheOrTemp() string {
 	if dir, err := os.UserCacheDir(); err == nil && dir != "" {

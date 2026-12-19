@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -21,6 +25,7 @@ import (
 
 func TestExecuteInstallsResourceProviderBeforePrepare(t *testing.T) {
 	defer gogopkg.ResetResourceProvider()
+	defer gogopkg.SetResourceLoader(nil)
 
 	var calls atomic.Int32
 	engine, err := sdkgogo.NewEngine(sdkgogo.NewConfig().WithResourceProvider(func(string) []byte {
@@ -268,7 +273,7 @@ func TestGogoClusteredStdinFlagsWorkflowAndFDAllowlist(t *testing.T) {
 	}
 	defer r.Close()
 	defer w.Close()
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	for _, badArgs := range [][]string{
 		{"-i", "127.0.0.1", "-p", "1", "--ef", fmt.Sprintf("/dev/fd/%d", r.Fd())},
 		{"-i", "127.0.0.1", "-p", "1", "--ff", fmt.Sprintf("/dev/fd/%d", r.Fd())},
@@ -279,7 +284,7 @@ func TestGogoClusteredStdinFlagsWorkflowAndFDAllowlist(t *testing.T) {
 	} {
 		out.Reset()
 		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: dir, Stdout: &out, Stderr: &out}); err == nil {
-			t.Fatalf("gogo %v succeeded under WithAllowedFDs guard", badArgs)
+			t.Fatalf("gogo %v succeeded under host-bridge guard", badArgs)
 		}
 	}
 }
@@ -338,7 +343,7 @@ func TestGogoPayloadResolutionSymlinkFDAndExistingEF(t *testing.T) {
 	}
 
 	cmd := New(nil)
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	for _, badArgs := range [][]string{
 		{"-i", "127.0.0.1", "-p", "1", "--payload", "k=fd-link"},
 		{"-i", "127.0.0.1", "-p", "1", "--payload", "k=" + relFD},
@@ -347,7 +352,7 @@ func TestGogoPayloadResolutionSymlinkFDAndExistingEF(t *testing.T) {
 	} {
 		var out bytes.Buffer
 		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: dir, Stdout: &out, Stderr: &out}); err == nil {
-			t.Fatalf("gogo %v succeeded under WithAllowedFDs guard", badArgs)
+			t.Fatalf("gogo %v succeeded under host-bridge guard", badArgs)
 		}
 	}
 }
@@ -404,4 +409,77 @@ func datFiles(t *testing.T, dir string) []string {
 		t.Fatal(err)
 	}
 	return matches
+}
+
+func TestRunLocalExploitLoadsNeutronTemplates(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path == "/gogo-local-poc-probe" {
+			_, _ = w.Write([]byte("VULN_MARKER_LOCAL"))
+			return
+		}
+		_, _ = w.Write([]byte("index"))
+	}))
+	defer srv.Close()
+
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pocYAML := []byte(`- id: local-test-poc
+  info:
+    name: Local Test PoC
+    severity: high
+    tags: http
+  http:
+    - method: GET
+      path:
+        - "{{BaseURL}}/gogo-local-poc-probe"
+      matchers:
+        - type: word
+          words:
+            - VULN_MARKER_LOCAL
+`)
+	var artifacts []coretool.LocalArtifact
+	rt := coretool.NewLocalRuntime(
+		"gogo",
+		[]string{"-i", "127.0.0.1", "-p", port, "-E", "local-test-poc", "-q"},
+		"", "", nil,
+		func(_ context.Context, name string) ([]byte, error) {
+			if name == "neutron" {
+				return pocYAML, nil
+			}
+			return nil, coretool.ErrLocalResourceNotFound
+		},
+		func(art coretool.LocalArtifact) error {
+			artifacts = append(artifacts, art)
+			return nil
+		},
+		nil,
+	)
+	if err := RunLocal(t.Context(), rt); err != nil {
+		t.Fatalf("RunLocal(-E local-test-poc) error = %v", err)
+	}
+
+	mu.Lock()
+	seen := append([]string(nil), paths...)
+	mu.Unlock()
+	hit := false
+	for _, p := range seen {
+		if p == "/gogo-local-poc-probe" {
+			hit = true
+			break
+		}
+	}
+	if !hit {
+		t.Fatalf("gogo RunLocal did not send neutron exploit probe; observed paths = %v", seen)
+	}
+	if len(artifacts) == 0 || !strings.Contains(string(artifacts[0].Data), "local-test-poc") {
+		t.Fatalf("expected artifact containing local-test-poc vuln, got %d artifacts (%v)", len(artifacts), artifacts)
+	}
 }

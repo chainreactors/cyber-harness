@@ -17,7 +17,6 @@ import (
 )
 
 type options struct {
-	Target              string
 	Templates           []*templates.Template
 	RestrictToTemplates bool
 	Fingers             []string
@@ -28,30 +27,18 @@ type options struct {
 	IDs                 []string
 	ExcludeIDs          []string
 	MaxPerFinger        int
-	Concurrency         int
-	RateLimit           int
 	TemplateList        bool
-	Debug               bool
 }
 
-func neutronExecuteStream(ctx context.Context, engine *sdkneutron.Engine, index *association.Index, opts options) (_ <-chan *sdkneutron.ExecuteResult, err error) {
+func neutronExecuteStream(ctx context.Context, engine *sdkneutron.Engine, target string, selected []*templates.Template, concurrency, rateLimit int, debug bool) (<-chan *sdkneutron.ExecuteResult, error) {
 	if engine == nil {
 		return nil, errors.New("neutron engine is not available")
 	}
 
-	if opts.Debug {
+	if debug {
 		common.NeutronLog = telemetry.EnableLogsDebug()
 	} else {
 		common.NeutronLog = telemetry.GlobalLogs()
-	}
-	selected, filtered := selectNeutronTemplates(engine, index, opts)
-	if filtered {
-		if len(selected) == 0 {
-			return nil, scanengine.ErrNoNeutronTemplates
-		}
-	}
-	if len(selected) == 0 {
-		selected = nonNilSortedTemplates(engine.Get())
 	}
 	if len(selected) == 0 {
 		out := make(chan *sdkneutron.ExecuteResult)
@@ -59,11 +46,11 @@ func neutronExecuteStream(ctx context.Context, engine *sdkneutron.Engine, index 
 		return out, nil
 	}
 
-	if opts.Concurrency > 1 {
-		return neutronExecuteTemplatesConcurrent(ctx, engine, opts.Target, selected, opts.Concurrency, opts.RateLimit), nil
+	if concurrency > 1 {
+		return neutronExecuteTemplatesConcurrent(ctx, engine, target, selected, concurrency, rateLimit), nil
 	}
 
-	task := sdkneutron.NewExecuteTask(opts.Target)
+	task := sdkneutron.NewExecuteTask(target)
 	task.Templates = selected
 	resultCh, err := engine.Execute(sdkneutron.NewContext().WithContext(ctx), task)
 	if err != nil {
@@ -167,6 +154,28 @@ func neutronExecuteTemplatesConcurrent(ctx context.Context, engine *sdkneutron.E
 }
 
 func selectNeutronTemplates(engine *sdkneutron.Engine, index *association.Index, opts options) ([]*templates.Template, bool) {
+	if engine == nil {
+		if len(opts.Templates) == 0 && !opts.RestrictToTemplates && len(opts.Fingers) == 0 && len(opts.Tags) == 0 &&
+			len(opts.ExcludeTags) == 0 && len(opts.Severities) == 0 && len(opts.ExcludeSeverities) == 0 &&
+			len(opts.IDs) == 0 && len(opts.ExcludeIDs) == 0 {
+			return nil, false
+		}
+		return nil, true
+	}
+	base := engine.Get()
+	if opts.RestrictToTemplates {
+		base = opts.Templates
+	} else if len(opts.Templates) > 0 {
+		base = append(append([]*templates.Template(nil), base...), opts.Templates...)
+	}
+	var allowedByFinger map[string]struct{}
+	if len(opts.Fingers) > 0 {
+		allowedByFinger = scanengine.FingerAllowedIDs(index, opts.Fingers, opts.MaxPerFinger)
+	}
+	return selectNeutronTemplatesFrom(base, allowedByFinger, opts)
+}
+
+func selectNeutronTemplatesFrom(base []*templates.Template, allowedByFinger map[string]struct{}, opts options) ([]*templates.Template, bool) {
 	hasFingerFilter := len(opts.Fingers) > 0
 	hasTagFilter := len(opts.Tags) > 0
 	hasExcludeTagFilter := len(opts.ExcludeTags) > 0
@@ -175,25 +184,8 @@ func selectNeutronTemplates(engine *sdkneutron.Engine, index *association.Index,
 	hasIDFilter := len(opts.IDs) > 0
 	hasExcludeIDFilter := len(opts.ExcludeIDs) > 0
 	hasExplicitTemplates := len(opts.Templates) > 0 || opts.RestrictToTemplates
-	if !hasExplicitTemplates && !hasFingerFilter && !hasTagFilter && !hasExcludeTagFilter && !hasSeverityFilter && !hasExcludeSeverityFilter && !hasIDFilter && !hasExcludeIDFilter {
-		return nil, false
-	}
-	if engine == nil {
-		return nil, true
-	}
-
-	base := engine.Get()
-	if opts.RestrictToTemplates {
-		base = opts.Templates
-	} else if len(opts.Templates) > 0 {
-		base = append(append([]*templates.Template(nil), base...), opts.Templates...)
-	}
-
-	allowedByFinger := map[string]struct{}{}
+	filtered := hasExplicitTemplates || hasFingerFilter || hasTagFilter || hasExcludeTagFilter || hasSeverityFilter || hasExcludeSeverityFilter || hasIDFilter || hasExcludeIDFilter
 	allowedFingers := stringSet(opts.Fingers)
-	if hasFingerFilter {
-		allowedByFinger = scanengine.FingerAllowedIDs(index, opts.Fingers, opts.MaxPerFinger)
-	}
 
 	allowedTags := stringSet(opts.Tags)
 	excludedTags := stringSet(opts.ExcludeTags)
@@ -202,8 +194,9 @@ func selectNeutronTemplates(engine *sdkneutron.Engine, index *association.Index,
 	allowedIDs := stringSet(opts.IDs)
 	excludedIDs := stringSet(opts.ExcludeIDs)
 
-	selected := make([]*templates.Template, 0)
-	seen := make(map[string]struct{})
+	selected := make([]*templates.Template, 0, len(base))
+	seen := make(map[string]struct{}, len(base))
+	skippedFingerBound := false
 	for _, tmpl := range base {
 		if tmpl == nil {
 			continue
@@ -221,6 +214,7 @@ func selectNeutronTemplates(engine *sdkneutron.Engine, index *association.Index,
 			// nginx 200). Skip unless the user explicitly selects by --id.
 			// The scan pipeline always provides --finger from gogo/spray
 			// fingerprint results, so this only affects the neutron CLI path.
+			skippedFingerBound = true
 			continue
 		}
 		if hasTagFilter && !templateHasAnyTag(tmpl, allowedTags) {
@@ -263,7 +257,7 @@ func selectNeutronTemplates(engine *sdkneutron.Engine, index *association.Index,
 		selected = append(selected, tmpl)
 	}
 	sortTemplates(selected)
-	return selected, true
+	return selected, filtered || skippedFingerBound
 }
 
 func templateHasAnyTag(tmpl *templates.Template, tags map[string]struct{}) bool {

@@ -14,6 +14,9 @@ func NewCommand(engines *engine.Set, logger telemetry.Logger, proxy string, even
 		return coretool.Command{}, fmt.Errorf("zombie engine is unavailable")
 	}
 	impl := New(engines.Zombie).WithLogger(logger).WithProxy(proxy).WithEvents(events)
+	if engines.Resources != nil {
+		impl.WithResourceProvider(engines.Resources.ZombieConfig)
+	}
 	return coretool.Command{
 		Name: impl.Name(), Usage: impl.Usage(), QuickReference: impl.QuickReference(),
 		DescriptionPath: "cyber://skills/cyber/okf/easm/zombie.md",

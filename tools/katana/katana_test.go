@@ -500,14 +500,14 @@ func TestKatanaBareStreamListHelpFDGuardAndConcurrentParse(t *testing.T) {
 		}
 	}
 
-	// 3. Unforwarded /dev/fd/N must be rejected across -list, -H, -o, -fc under WithAllowedFDs.
+	// 3. Unforwarded /dev/fd/N must be rejected across -list, -H, -o, -fc under host-bridge mode.
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
 	defer w.Close()
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	for _, badArgs := range [][]string{
 		{"-list", fmt.Sprintf("/dev/fd/%d", r.Fd())},
 		{"-u", srv.URL, "-H", fmt.Sprintf("/dev/fd/%d", r.Fd())},
@@ -516,7 +516,7 @@ func TestKatanaBareStreamListHelpFDGuardAndConcurrentParse(t *testing.T) {
 	} {
 		out.Reset()
 		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Stdout: &out, Stderr: &out}); err == nil {
-			t.Fatalf("katana %v succeeded under WithAllowedFDs guard", badArgs)
+			t.Fatalf("katana %v succeeded under host-bridge guard", badArgs)
 		}
 	}
 
@@ -579,7 +579,7 @@ func TestKatanaPositionalArgsSymlinkFDGuardAndOutputFile(t *testing.T) {
 	}
 
 	// 3. Relative traversal and symlinks pointing to unforwarded /dev/fd/N are rejected
-	// across -u, -fc, and -o under WithAllowedFDs.
+	// across -u, -fc, and -o under host-bridge mode.
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -597,7 +597,7 @@ func TestKatanaPositionalArgsSymlinkFDGuardAndOutputFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	for _, badArgs := range [][]string{
 		{"-u", "fd-link"},
 		{"-u", relFD},
@@ -608,7 +608,7 @@ func TestKatanaPositionalArgsSymlinkFDGuardAndOutputFile(t *testing.T) {
 	} {
 		out.Reset()
 		if _, err := cmd.Run(guarded, &coretool.Execution{Args: badArgs, Dir: dir, Stdout: &out, Stderr: &out}); err == nil {
-			t.Fatalf("katana %v succeeded under WithAllowedFDs guard", badArgs)
+			t.Fatalf("katana %v succeeded under host-bridge guard", badArgs)
 		}
 	}
 }

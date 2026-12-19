@@ -1724,7 +1724,7 @@ func TestScanRejectsUnforwardedFDDictAndRuleFlags(t *testing.T) {
 
 	cmd := New(&engine.Set{})
 	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
-	restrictedCtx := toolargs.WithAllowedFDs(t.Context(), nil)
+	restrictedCtx := toolargs.WithHostBridge(t.Context())
 	for _, flag := range []string{"--dict", "--rule"} {
 		var out bytes.Buffer
 		_, runErr := cmd.Run(restrictedCtx, &coretool.Execution{

@@ -320,6 +320,12 @@ func (c *Command) emitLoots(ctx context.Context, coll *collector) (err error) {
 	return err
 }
 
+// DebugFlagEnabled reports whether args enables scan's --debug flag.
+func DebugFlagEnabled(args []string) bool {
+	expanded := toolargs.ExpandGoFlagsShortArgs(args, scanBoolShortFlags, scanValueFlags, nil)
+	return toolargs.BoolFlagEnabledWith(expanded, map[string]bool{"--debug": true}, scanValueFlags)
+}
+
 var (
 	scanBoolShortFlags = toolargs.GoFlagsBoolShortFlags(&flags{})
 	scanValueFlags     = toolargs.GoFlagsValueFlags(&flags{})

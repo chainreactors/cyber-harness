@@ -45,13 +45,11 @@ const (
 	frameCancel     byte = 6
 	frameExit       byte = 7
 	frameStdinPull  byte = 8
-	frameFDs        byte = 9
 	framePipeClosed byte = 10
 
 	bridgeChunkSize       = 32 << 10
 	bridgeStdinWindow     = 256 << 10
-	bridgeMaxFrameSize    = 4 << 20
-	maxBridgeFDs          = 32
+	bridgeMaxFrameSize    = 64 << 20
 	maxRetainedShimDirs   = 32
 	staleShimDirMinAge    = 10 * time.Minute
 	bridgeHandshakeBudget = 5 * time.Second
@@ -69,33 +67,30 @@ func isReservedShellName(name string) bool {
 	return reserved
 }
 
-type fdPatch struct {
-	ArgIndex int    `json:"arg_index"`
-	Prefix   string `json:"prefix,omitempty"`
-	Suffix   string `json:"suffix,omitempty"`
-	FDIndex  int    `json:"fd_index"`
-}
-
 type bridgeRequest struct {
-	Token     string    `json:"token"`
-	Command   string    `json:"command"`
-	Args      []string  `json:"args,omitempty"`
-	Dir       string    `json:"dir,omitempty"`
-	Env       []string  `json:"env,omitempty"`
-	ContextID string    `json:"context_id,omitempty"`
-	FDCount   int       `json:"fd_count,omitempty"`
-	FDPatches []fdPatch `json:"fd_patches,omitempty"`
+	Token         string   `json:"token"`
+	Command       string   `json:"command"`
+	Args          []string `json:"args,omitempty"`
+	Dir           string   `json:"dir,omitempty"`
+	Env           []string `json:"env,omitempty"`
+	ContextID     string   `json:"context_id,omitempty"`
+	LocalCommands []string `json:"local_commands,omitempty"`
 }
 
 // Intercept shim link invocations before main() runs so every host binary
 // exposes its CommandRegistry to native OS shells, tmux PTYs, and subprocesses.
+// Binaries that register local runners via HandleShim in main() set
+// CYBER_CMD_SHIM_MODE=main so init() defers to main().
 func init() {
+	if os.Getenv(bridgeShimModeEnv) == bridgeShimModeMain {
+		return
+	}
 	if os.Getenv(bridgeAddrEnv) == "" || os.Getenv(bridgeTokenEnv) == "" {
 		return
 	}
 	if binDir := os.Getenv(bridgeBinDirEnv); binDir != "" {
 		if cmd, ok := isShimInvocation(binDir); ok {
-			os.Exit(runShimClient(cmd))
+			os.Exit(runShimClient(cmd, nil))
 		}
 	}
 }
@@ -164,12 +159,9 @@ func dialBridgeLoopback(addr string) (*net.TCPConn, error) {
 	return net.DialTCP("tcp", nil, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
 }
 
-func runShimClient(command string) int {
+func runShimClient(command string, runners map[string]coretool.LocalRunner) int {
 	cwd, _ := os.Getwd()
 	args := append([]string(nil), os.Args[1:]...)
-	// Collect shell-provided extra FDs (process substitution) BEFORE dialing the
-	// bridge socket so our own socket FD can never collide with an argv path.
-	fds, patches := collectShimFDs(args)
 
 	conn, err := dialBridge(os.Getenv(bridgeAddrEnv))
 	if err != nil {
@@ -178,24 +170,15 @@ func runShimClient(command string) int {
 	}
 	defer conn.Close()
 
-	if !supportsFDPassing(conn) {
-		if len(fds) > 0 {
-			fmt.Fprintf(os.Stderr, "cyber command bridge: process substitution requires unix domain socket\n")
-			return 125
-		}
-		fds, patches = nil, nil
-	}
-
 	fc := &frameConn{conn: conn}
 	reqBytes, err := json.Marshal(bridgeRequest{
-		Token:     os.Getenv(bridgeTokenEnv),
-		Command:   command,
-		Args:      args,
-		Dir:       cwd,
-		Env:       os.Environ(),
-		ContextID: os.Getenv(bridgeCtxEnv),
-		FDCount:   len(fds),
-		FDPatches: patches,
+		Token:         os.Getenv(bridgeTokenEnv),
+		Command:       command,
+		Args:          args,
+		Dir:           cwd,
+		Env:           os.Environ(),
+		ContextID:     os.Getenv(bridgeCtxEnv),
+		LocalCommands: sortedRunnerNames(runners),
 	})
 	if err != nil || fc.send(frameReq, reqBytes) != nil {
 		fmt.Fprintf(os.Stderr, "cyber command bridge request failed\n")
@@ -203,37 +186,6 @@ func runShimClient(command string) int {
 	}
 
 	reader := bufio.NewReader(conn)
-	// Complete any SCM_RIGHTS handshake synchronously before installing the
-	// signal goroutine so a concurrent frameCancel can never interleave with
-	// the raw 1-byte ancillary payload on the Unix domain socket.
-	if len(fds) > 0 {
-		_ = conn.SetReadDeadline(time.Now().Add(bridgeHandshakeBudget))
-		for len(fds) > 0 {
-			kind, payload, rerr := readFrame(reader)
-			if rerr != nil {
-				return 125
-			}
-			switch kind {
-			case frameFDs:
-				if err := sendShimFDs(conn, fds); err != nil {
-					return 125
-				}
-				closeFDs(fds)
-				fds = nil
-			case frameStderr:
-				_, _ = os.Stderr.Write(payload)
-			case frameExit:
-				_ = os.Stderr.Sync()
-				if len(payload) == 1 {
-					return int(payload[0])
-				}
-				return 0
-			default:
-				return 125
-			}
-		}
-		_ = conn.SetReadDeadline(time.Time{})
-	}
 
 	pumper := newShimStdinPumper(fc)
 	defer pumper.Close()
@@ -243,12 +195,35 @@ func runShimClient(command string) int {
 	})
 	defer stopPipeWatch()
 
+	connClosed := make(chan struct{})
+	var closeConnChOnce sync.Once
+	markConnClosed := func() {
+		closeConnChOnce.Do(func() { close(connClosed) })
+	}
+	defer markConnClosed()
+
+	var (
+		localMu      sync.Mutex
+		activeClient *shimLocalClient
+		activeCancel context.CancelFunc
+		localDone    chan struct{}
+	)
+	cancelLocal := func() {
+		localMu.Lock()
+		cancelFn := activeCancel
+		localMu.Unlock()
+		if cancelFn != nil {
+			cancelFn()
+		}
+	}
+
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 	cancelDone := make(chan struct{})
 	defer close(cancelDone)
 	var signalExit atomic.Int32
+	var hostCancelExit atomic.Int32
 	go func() {
 		first, ok := <-sigCh
 		if !ok {
@@ -261,15 +236,16 @@ func runShimClient(command string) int {
 			grace = 300 * time.Millisecond
 		}
 		signalExit.Store(code)
+		cancelLocal()
 		pumper.Close()
 		// Bound any in-flight pumper write and dispatch frameCancel off-goroutine
 		// so fc.mu contention can never delay grace escalation or a second signal.
 		_ = conn.SetWriteDeadline(time.Now().Add(grace))
 		go func() { _ = fc.send(frameCancel, []byte{byte(code)}) }()
-		// Let cooperative host commands flush final output and return frameExit.
+		// Let cooperative commands flush final output and return frameExit.
 		// Escalate to connection close + forced process exit on a second signal
-		// or grace expiry so a blocked os.Stdout.Write on a full downstream pipe
-		// can never leave a zombie shim behind.
+		// or grace expiry so a blocked write or unresponsive runner can never
+		// leave a zombie shim behind.
 		timer := time.NewTimer(grace)
 		defer timer.Stop()
 		select {
@@ -287,7 +263,12 @@ func runShimClient(command string) int {
 	for {
 		kind, payload, err := readFrame(reader)
 		if err != nil {
+			markConnClosed()
+			cancelLocal()
 			if code := signalExit.Load(); code != 0 {
+				return int(code)
+			}
+			if code := hostCancelExit.Load(); code != 0 {
 				return int(code)
 			}
 			return 125
@@ -316,8 +297,90 @@ func runShimClient(command string) int {
 			}
 		case frameStderr:
 			_, _ = os.Stderr.Write(payload)
+		case frameLocalStart:
+			var start localStartPayload
+			if uerr := json.Unmarshal(payload, &start); uerr != nil {
+				fmt.Fprintf(os.Stderr, "%s: invalid local start payload: %v\n", command, uerr)
+				_ = fc.send(frameLocalDone, encodeLocalDone(125, uerr.Error()))
+				continue
+			}
+			pumper.Close()
+			runner := runners[start.Command]
+			if runner == nil {
+				msg := fmt.Sprintf("%s: local runner not registered", start.Command)
+				fmt.Fprintln(os.Stderr, msg)
+				_ = fc.send(frameLocalDone, encodeLocalDone(127, msg))
+				continue
+			}
+			localCtx, lcancel := context.WithCancel(context.Background())
+			client := newShimLocalClient(fc, start, connClosed)
+			done := make(chan struct{})
+			localMu.Lock()
+			activeClient = client
+			activeCancel = lcancel
+			localDone = done
+			alreadySignaled := signalExit.Load() != 0 || hostCancelExit.Load() != 0
+			localMu.Unlock()
+			if alreadySignaled {
+				lcancel()
+			}
+			go func() {
+				defer close(done)
+				defer lcancel()
+				runErr := runLocalWithRecover(localCtx, runner, client.rt)
+				code, errMsg := finishLocalRun(localCtx, runErr, int(signalExit.Load()))
+				_ = os.Stdout.Sync()
+				_ = os.Stderr.Sync()
+				localMu.Lock()
+				if activeClient == client {
+					activeClient = nil
+					activeCancel = nil
+				}
+				localMu.Unlock()
+				client.closePending()
+				_ = fc.send(frameLocalDone, encodeLocalDone(code, errMsg))
+			}()
+		case frameResourceResp:
+			localMu.Lock()
+			client := activeClient
+			localMu.Unlock()
+			if client != nil {
+				client.deliverResourceResp(payload)
+			}
+		case frameCancel:
+			code := int32(130)
+			if len(payload) == 1 && payload[0] != 0 {
+				code = int32(payload[0])
+			}
+			hostCancelExit.Store(code)
+			cancelLocal()
+			localMu.Lock()
+			done := localDone
+			localMu.Unlock()
+			if done != nil {
+				go func(doneCh <-chan struct{}, exitCode int32) {
+					timer := time.NewTimer(500 * time.Millisecond)
+					defer timer.Stop()
+					select {
+					case <-cancelDone:
+					case <-doneCh:
+					case <-timer.C:
+						_ = conn.Close()
+						os.Exit(int(exitCode))
+					}
+				}(done, code)
+			}
 		case frameExit:
 			pumper.Close()
+			localMu.Lock()
+			done := localDone
+			localMu.Unlock()
+			if done != nil {
+				select {
+				case <-done:
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
 			_ = os.Stdout.Sync()
 			_ = os.Stderr.Sync()
 			if len(payload) == 1 {
@@ -557,6 +620,13 @@ func (b *bridgeStdinBuffer) Close() {
 	b.buffered = 0
 	b.cond.Broadcast()
 	b.mu.Unlock()
+}
+
+func (b *bridgeStdinBuffer) Pulled() bool {
+	b.mu.Lock()
+	pulled := !b.unpulled
+	b.mu.Unlock()
+	return pulled
 }
 
 type bridgeContext struct {
@@ -867,19 +937,24 @@ func (b *CommandBridge) Env(base []string, ctxID string) []string {
 		return base
 	}
 	binDir := b.BinDir()
+	shimMode := ""
+	if mainShimEnabled.Load() {
+		shimMode = bridgeShimModeMain
+	}
 	overrides := []string{
 		bridgeAddrEnv + "=" + b.addr,
 		bridgeTokenEnv + "=" + b.contextToken(ctxID),
 		bridgeBinDirEnv + "=" + binDir,
 		bridgeCtxEnv + "=" + ctxID,
+		bridgeShimModeEnv + "=" + shimMode,
 	}
-	merged := mergeEnv(base, overrides)
+	merged := coretool.MergeEnv(base, overrides)
 	if binDir != "" {
 		merged = prependPathEnv(merged, binDir)
 	}
 	// Avoid Go's -race runtime 1s default atexit sleep on short-lived shim exits
 	// while preserving any caller- or host-configured GORACE options.
-	gorace := lookupEnvValue(merged, "GORACE")
+	gorace, _ := coretool.LookupEnv(merged, "GORACE")
 	if gorace == "" {
 		gorace = os.Getenv("GORACE")
 	}
@@ -888,7 +963,7 @@ func (b *CommandBridge) Env(base []string, ctxID string) []string {
 		if gorace != "" {
 			val = gorace + " " + val
 		}
-		merged = mergeEnv(merged, []string{"GORACE=" + val})
+		merged = coretool.MergeEnv(merged, []string{"GORACE=" + val})
 	}
 	return merged
 }
@@ -1020,8 +1095,6 @@ func (b *CommandBridge) acquireContext(id string) (context.Context, *coretool.Ex
 }
 
 func (b *CommandBridge) handle(conn net.Conn) {
-	// Read frameReq directly from conn (no bufio read-ahead) so optional
-	// SCM_RIGHTS ancillary data on Unix domain sockets stays aligned.
 	_ = conn.SetReadDeadline(time.Now().Add(bridgeHandshakeBudget))
 	kind, payload, err := readFrame(conn)
 	if err != nil || kind != frameReq {
@@ -1051,64 +1124,37 @@ func (b *CommandBridge) handle(conn net.Conn) {
 		return
 	}
 	defer releaseCtx()
-
-	var hostFDs []int
-	var closeFDsOnce sync.Once
-	closeHostFDs := func() {
-		closeFDsOnce.Do(func() {
-			closeFDs(hostFDs)
-		})
-	}
-	defer closeHostFDs()
-
-	if req.FDCount > 0 {
-		if !supportsFDPassing(conn) {
-			_ = fc.send(frameStderr, []byte("process substitution requires unix domain socket\n"))
-			_ = fc.send(frameExit, []byte{125})
-			halfCloseConn(conn, nil)
-			return
-		}
-		if req.FDCount > maxBridgeFDs {
-			_ = fc.send(frameStderr, []byte("too many forwarded file descriptors\n"))
-			_ = fc.send(frameExit, []byte{126})
-			halfCloseConn(conn, nil)
-			return
-		}
-		if err := fc.send(frameFDs, nil); err != nil {
-			return
-		}
-		var fdErr error
-		hostFDs, fdErr = recvShimFDs(conn, req.FDCount)
-		if fdErr != nil {
-			_ = fc.send(frameStderr, []byte("failed to receive process substitution fd\n"))
-			_ = fc.send(frameExit, []byte{125})
-			halfCloseConn(conn, nil)
-			return
-		}
-		req.Args = applyFDPatches(req.Args, req.FDPatches, hostFDs)
-	}
 	_ = conn.SetReadDeadline(time.Time{})
 
-	callCtx, cancel := context.WithCancel(toolargs.WithAllowedFDs(baseCtx, hostFDs))
+	callCtx, cancel := context.WithCancel(toolargs.WithHostBridge(baseCtx))
 	defer cancel()
 
 	stdinBuf := newBridgeStdinBuffer(func(credit uint32) { _ = fc.sendCredit(credit) })
 	defer stdinBuf.Close()
+
+	var cancelExitCode atomic.Int32
+	var shimCanceled atomic.Bool
+	localSess := newBridgeLocalSession(fc, conn, req.LocalCommands, stdinBuf, baseCtx, &shimCanceled)
+	if localSess != nil {
+		callCtx = coretool.WithLocalSession(callCtx, localSess)
+	}
+
 	stopCancel := context.AfterFunc(callCtx, func() {
 		stdinBuf.CloseWithError(callCtx.Err())
-		// Bound any stdout/stderr write stalled on a full socket buffer so the
-		// host command observes cancellation promptly instead of deadlocking
-		// DrainContext. Use a short budget on parent/timeout cancellation and a
-		// longer grace for cooperative shim SIGINT (frameCancel).
+		// Bound any stalled socket write so the host command observes
+		// cancellation promptly instead of deadlocking DrainContext. Keep the
+		// write deadline at least as long as RunLocal's shim cancel grace so an
+		// in-flight resource response does not sever the socket before frameExit.
 		grace := 150 * time.Millisecond
 		if baseCtx.Err() == nil {
 			grace = 1500 * time.Millisecond
+		} else if localSess.isActive() {
+			grace = 500 * time.Millisecond
 		}
 		_ = conn.SetWriteDeadline(time.Now().Add(grace))
 	})
 	defer stopCancel()
 
-	var cancelExitCode atomic.Int32
 	reader := bufio.NewReader(conn)
 	readDone := make(chan struct{})
 	go func() {
@@ -1117,6 +1163,7 @@ func (b *CommandBridge) handle(conn net.Conn) {
 		for {
 			k, data, rerr := readFrame(reader)
 			if rerr != nil {
+				localSess.onDisconnect()
 				markSettled()
 				cancel()
 				return
@@ -1131,6 +1178,7 @@ func (b *CommandBridge) handle(conn net.Conn) {
 			case frameStdinEOF:
 				stdinBuf.CloseEOF()
 			case frameCancel:
+				shimCanceled.Store(true)
 				if len(data) == 1 && data[0] != 0 {
 					cancelExitCode.Store(int32(data[0]))
 				}
@@ -1141,6 +1189,14 @@ func (b *CommandBridge) handle(conn net.Conn) {
 				// to receive any final output and frameExit cleanly.
 			case framePipeClosed:
 				markPipeClosed(cancel)
+			case frameResourceReq:
+				localSess.handleResourceReq(data)
+			case frameArtifact:
+				localSess.handleArtifact(data)
+			case frameLoot:
+				localSess.handleLoot(data)
+			case frameLocalDone:
+				localSess.handleLocalDone(data)
 			}
 		}
 	}()
@@ -1175,7 +1231,6 @@ func (b *CommandBridge) handle(conn net.Conn) {
 		runErr = fmt.Errorf("%s: %w", req.Command, exec.ErrNotFound)
 	}
 	markSettled()
-	closeHostFDs()
 	stdinBuf.Close()
 	stopCancel()
 
@@ -1268,7 +1323,7 @@ func filterBridgeCommandNames(names []string) []string {
 		if isReservedShellName(name) {
 			continue
 		}
-		key := envKey(name)
+		key := coretool.EnvKey(name)
 		if _, dup := seen[key]; dup {
 			continue
 		}
@@ -1317,53 +1372,15 @@ func randomHex(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
-func envKey(key string) string {
-	if runtime.GOOS == "windows" {
-		return strings.ToUpper(key)
-	}
-	return key
-}
-
-func mergeEnv(base, overrides []string) []string {
-	out := make([]string, 0, len(base)+len(overrides))
-	index := make(map[string]int, len(base)+len(overrides))
-	for _, list := range [][]string{base, overrides} {
-		for _, kv := range list {
-			k, _, ok := strings.Cut(kv, "=")
-			if !ok {
-				continue
-			}
-			ek := envKey(k)
-			if i, exists := index[ek]; exists {
-				out[i] = kv
-				continue
-			}
-			index[ek] = len(out)
-			out = append(out, kv)
-		}
-	}
-	return out
-}
-
-func lookupEnvValue(env []string, key string) string {
-	target := envKey(key)
-	for i := len(env) - 1; i >= 0; i-- {
-		if k, v, ok := strings.Cut(env[i], "="); ok && envKey(k) == target {
-			return v
-		}
-	}
-	return ""
-}
-
 func prependPathEnv(env []string, dir string) []string {
 	if dir == "" {
 		return env
 	}
 	sep := string(os.PathListSeparator)
-	pathKey := envKey("PATH")
+	pathKey := coretool.EnvKey("PATH")
 	for i, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
-		if !ok || envKey(k) != pathKey {
+		if !ok || coretool.EnvKey(k) != pathKey {
 			continue
 		}
 		if v == dir || strings.HasPrefix(v, dir+sep) {
@@ -1377,7 +1394,7 @@ func prependPathEnv(env []string, dir string) []string {
 		return env
 	}
 	for _, kv := range os.Environ() {
-		if k, v, ok := strings.Cut(kv, "="); ok && envKey(k) == pathKey {
+		if k, v, ok := strings.Cut(kv, "="); ok && coretool.EnvKey(k) == pathKey {
 			if v != "" {
 				return append(env, k+"="+dir+sep+v)
 			}

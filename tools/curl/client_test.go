@@ -102,6 +102,41 @@ func TestResponseEmitsSprayArtifact(t *testing.T) {
 	}
 }
 
+func TestRunLocalEmitsSprayArtifact(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("local-ok"))
+	}))
+	defer srv.Close()
+
+	var emitted []coretool.LocalArtifact
+	rt := coretool.NewLocalRuntime("curl", []string{"-o", os.DevNull, srv.URL}, "", "", nil, nil, func(art coretool.LocalArtifact) error {
+		emitted = append(emitted, art)
+		return nil
+	}, nil)
+	if err := RunLocal(t.Context(), rt); err != nil {
+		t.Fatalf("RunLocal error = %v", err)
+	}
+	if len(emitted) != 1 {
+		t.Fatalf("emitted artifacts = %d, want 1", len(emitted))
+	}
+	expectedURL := srv.URL + "/"
+	if emitted[0].Tool != "spray" || emitted[0].Kind != toolpb.ArtifactKindWeb || emitted[0].Target != expectedURL {
+		t.Fatalf("artifact metadata = %+v", emitted[0])
+	}
+	var summary struct {
+		URL        string `json:"url"`
+		Status     int    `json:"status"`
+		BodyLength int64  `json:"body_length"`
+	}
+	if err := json.Unmarshal(emitted[0].Data, &summary); err != nil {
+		t.Fatalf("unmarshal artifact: %v", err)
+	}
+	if summary.URL != expectedURL || summary.Status != http.StatusOK || summary.BodyLength != int64(len("local-ok")) {
+		t.Fatalf("artifact summary = %+v", summary)
+	}
+}
+
 func TestDefaultBrowserHeaders(t *testing.T) {
 	var got http.Header
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1116,7 +1151,7 @@ func TestCurlMaxTimeBoundsStalledStdinAndDashOutputRouting(t *testing.T) {
 
 	// 3. -s -c /dev/fd/99 under bridge allowlist must fail instead of silently succeeding.
 	if runtime.GOOS != "windows" {
-		guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+		guarded := toolargs.WithHostBridge(t.Context())
 		_, err := New().Run(guarded, &coretool.Execution{
 			Args:   []string{"-s", "-c", "/dev/fd/99", srv.URL},
 			Dir:    workDir,
@@ -1127,7 +1162,7 @@ func TestCurlMaxTimeBoundsStalledStdinAndDashOutputRouting(t *testing.T) {
 			t.Fatalf("curl -s -c /dev/fd/99 err = %v, want curl (23)", err)
 		}
 
-		// 4. CURL_CA_BUNDLE pointing to an unforwarded host FD must be blocked by WithAllowedFDs.
+		// 4. CURL_CA_BUNDLE pointing to an unforwarded host FD must be blocked in host-bridge mode.
 		caR, caW, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)
@@ -1160,7 +1195,7 @@ func TestCurlMaxTimeBoundsStalledStdinAndDashOutputRouting(t *testing.T) {
 				}
 				defer pr.Close()
 				defer pw.Close()
-				allowed := toolargs.WithAllowedFDs(t.Context(), []int{int(pw.Fd())})
+				allowed := t.Context()
 				started := time.Now()
 				_, err = New().Run(allowed, &coretool.Execution{
 					Args:   []string{"-m", "0.08", flag, fmt.Sprintf("/dev/fd/%d", pw.Fd()), bigSrv.URL},

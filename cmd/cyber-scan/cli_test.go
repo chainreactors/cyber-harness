@@ -397,12 +397,33 @@ func TestParseCLIDefaultsOverallTimeoutForExtensionCommands(t *testing.T) {
 	}
 }
 
+func TestParseScannerCLIDebugFlagRespectsValueFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"gogo", "-f", "--debug", "-i", "127.0.0.1"}, false},
+		{[]string{"gogo", "-i", "127.0.0.1", "--debug"}, true},
+		{[]string{"katana", "-debug", "-u", "http://example.com"}, true},
+		{[]string{"katana", "-H", "-debug", "-u", "http://example.com"}, false},
+		{[]string{"proton", "-e", "--debug", "-i", "."}, false},
+	} {
+		parsed, err := parseCLI(tc.args, io.Discard)
+		if err != nil {
+			t.Fatalf("parseCLI(%v) error = %v", tc.args, err)
+		}
+		if parsed.Option.Debug != tc.want {
+			t.Fatalf("parseCLI(%v).Option.Debug = %v, want %v", tc.args, parsed.Option.Debug, tc.want)
+		}
+	}
+}
+
 func TestDirectScannerModeSuppressesInitInfoByDefault(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := telemetry.NewLogger(telemetry.LogConfig{Output: &logBuf})
 	err := runDirectScannerMode(context.Background(), newCyberScanProfile, &cfg.Option{
 		MiscOptions: cfg.MiscOptions{NoColor: true},
-	}, []string{"scan", "-i", "http://127.0.0.1:1", "--timeout", "1", "--no-color"}, logger, taskcli.NewOutput(&cfg.Option{}, nil, nil))
+	}, []string{"scan", "-i", "http://127.0.0.1:1", "--timeout", "1", "--no-color"}, nil, logger, taskcli.NewOutput(&cfg.Option{}, nil, nil))
 	if err != nil {
 		t.Fatalf("RunDirectScannerMode() error = %v", err)
 	}
@@ -419,7 +440,7 @@ func TestDirectScannerModeDebugShowsInitInfo(t *testing.T) {
 	logger := telemetry.NewLogger(telemetry.LogConfig{Debug: true, Output: &logBuf})
 	err := runDirectScannerMode(context.Background(), newCyberScanProfile, &cfg.Option{
 		MiscOptions: cfg.MiscOptions{Debug: true, NoColor: true},
-	}, []string{"scan", "-i", "http://127.0.0.1:1", "--timeout", "1", "--no-color"}, logger, taskcli.NewOutput(&cfg.Option{}, nil, nil))
+	}, []string{"scan", "-i", "http://127.0.0.1:1", "--timeout", "1", "--no-color"}, nil, logger, taskcli.NewOutput(&cfg.Option{}, nil, nil))
 	if err != nil {
 		t.Fatalf("RunDirectScannerMode() error = %v", err)
 	}

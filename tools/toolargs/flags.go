@@ -18,18 +18,6 @@ func BoolFlagEnabledWith(args []string, targets, valueFlags map[string]bool) boo
 		if arg == "--" {
 			break
 		}
-		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' {
-			short := arg[:2]
-			if arg[2] == '=' {
-				if targets[short] {
-					enabled = truthyFlagValue(arg[3:])
-				}
-				continue
-			}
-			if valueFlags[short] && !valueFlags[arg] {
-				continue
-			}
-		}
 		if key, val, ok := strings.Cut(arg, "="); ok {
 			if targets[key] {
 				enabled = truthyFlagValue(val)
@@ -39,6 +27,12 @@ func BoolFlagEnabledWith(args []string, targets, valueFlags map[string]bool) boo
 		if targets[arg] {
 			enabled = true
 			continue
+		}
+		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' {
+			short := arg[:2]
+			if valueFlags[short] && !valueFlags[arg] {
+				continue
+			}
 		}
 		if valueFlags[arg] && i+1 < len(args) {
 			i++

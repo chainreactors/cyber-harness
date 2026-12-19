@@ -444,7 +444,7 @@ func TestFetchCommandRejectsUnforwardedFDCABundle(t *testing.T) {
 	defer pw.Close()
 
 	cmd := NewFetchCommand()
-	guarded := toolargs.WithAllowedFDs(t.Context(), nil)
+	guarded := toolargs.WithHostBridge(t.Context())
 	var out bytes.Buffer
 	_, err = cmd.Run(guarded, &coretool.Execution{
 		Args:   []string{srv.URL},

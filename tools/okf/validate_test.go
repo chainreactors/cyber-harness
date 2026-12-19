@@ -185,7 +185,7 @@ func TestCommandRejectsStreamAndUnforwardedFDPaths(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 
-	restrictedCtx := toolargs.WithAllowedFDs(t.Context(), nil)
+	restrictedCtx := toolargs.WithHostBridge(t.Context())
 	for _, target := range []string{"/dev/stdin", fmt.Sprintf("/dev/fd/%d", r.Fd())} {
 		var out bytes.Buffer
 		_, runErr := command.Run(restrictedCtx, &coretool.Execution{
