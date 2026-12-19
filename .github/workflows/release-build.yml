@@ -32,7 +32,6 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
           submodules: recursive
 
       - name: Set up Node.js
@@ -72,27 +71,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - id: cyber-scan
-            build: cyber-scan
-            targets: "linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64"
-          - id: cyber-harness
-            build: cyber-harness
-            targets: "linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64"
-          - id: cyber-audit
-            build: cyber-audit
-            targets: "linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64"
-
-    env:
-      GORELEASER_CURRENT_TAG: ${{ inputs.tag }}
+        build: [cyber-scan, cyber-harness, cyber-audit]
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
           submodules: recursive
 
       - name: Set up Go
@@ -108,67 +93,58 @@ jobs:
           name: embedded-frontend
           path: web/static
 
-      - name: Generate embedded resources
-        run: go generate ./tools/resources ./tools/proton/resources
-
-      - name: Generate tool metadata
-        run: make arsenal-spec audit-arsenal-spec
-
       - name: Load the build editions
         run: grep -Ev '^[[:space:]]*(#|$)' editions.env >> "$GITHUB_ENV"
 
-      - name: Install GoReleaser
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          install-only: true
-          version: v2.13.0
-
-      # .goreleaser.yml defines the compile. This loop only chooses a target.
+      # The same flags and edition tags as the Makefile targets, plus the
+      # version. Every product is pure Go, so one runner cross-compiles all six
+      # targets.
       - name: Build binaries
-        shell: bash
+        env:
+          BUILD: ${{ matrix.build }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          BUILD="${{ matrix.build }}"
-          TARGETS="${{ matrix.targets }}"
-          VERSION="${GORELEASER_CURRENT_TAG#v}"
-          OUTDIR="dist/build"
-          mkdir -p "${OUTDIR}"
+          case "$BUILD" in
+            cyber-scan) dir=. pkg=./cmd/cyber-scan tags="$STANDARD_TAGS" ;;
+            cyber-harness) dir=. pkg=./cmd/cyber-harness tags="$FULL_TAGS" ;;
+            cyber-audit) dir=cmd/audit pkg=. tags=arsenal_embed ;;
+          esac
+          ldflags="-s -w -X github.com/chainreactors/cyber/pkg/config.Version=${TAG#v}"
+          mkdir -p dist/build
 
-          for target in $TARGETS; do
-            IFS='/' read -r goos goarch <<< "$target"
-            suffix=""; [[ "$goos" == "windows" ]] && suffix=".exe"
-            out="${OUTDIR}/${BUILD}_${goos}_${goarch}${suffix}"
-            echo "  compiling ${goos}/${goarch} → ${out}"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            export GOOS="${target%/*}" GOARCH="${target#*/}"
+            suffix=""; [[ "$GOOS" == "windows" ]] && suffix=".exe"
+            out="${PWD}/dist/build/${BUILD}_${GOOS}_${GOARCH}${suffix}"
+            echo "  compiling ${target} → ${out}"
 
+            # Audit releases embed the tools their bundle selects for the target.
             if [[ "$BUILD" == "cyber-audit" ]]; then
-              make embed-audit ARSENAL_GOOS="$goos" ARSENAL_GOARCH="$goarch"
+              make embed-audit
             fi
+            CGO_ENABLED=0 GOWORK=off go -C "$dir" build -trimpath -buildvcs=false \
+              -tags "$tags" -ldflags "$ldflags" -o "$out" "$pkg"
 
-            GOOS="$goos" GOARCH="$goarch" \
-              goreleaser build --id "$BUILD" --single-target --clean --skip=validate -o "$out"
-
-            if [[ "$goos" == "darwin" ]]; then
+            if [[ "$GOOS" == "darwin" ]]; then
               file_info="$(file -b "$out")"
               echo "  ${file_info}"
-              case "$goarch" in
+              case "$GOARCH" in
                 amd64) grep -Eq 'Mach-O 64-bit.*x86_64' <<< "$file_info" ;;
                 arm64) grep -Eq 'Mach-O 64-bit.*arm64' <<< "$file_info" ;;
               esac
             fi
           done
+          unset GOOS GOARCH
 
-          if [[ -x "${OUTDIR}/${BUILD}_linux_amd64" ]]; then
-            expected="$BUILD"
-            test "$("${OUTDIR}/${BUILD}_linux_amd64" --version)" = "$expected v${VERSION}"
-          fi
-
+          test "$("dist/build/${BUILD}_linux_amd64" --version)" = "$BUILD v${TAG#v}"
           echo "=== Binaries ==="
-          ls -lh "${OUTDIR}/"
+          ls -lh dist/build/
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: release-${{ matrix.id }}
+          name: release-${{ matrix.build }}
           path: dist/build/*
           retention-days: 1
 
@@ -183,7 +159,6 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@v8

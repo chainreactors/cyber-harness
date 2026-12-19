@@ -27,55 +27,33 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: ${{ env.ACT != 'true' }}
 
       - name: Load the build editions
         run: grep -Ev '^[[:space:]]*(#|$)' editions.env >> "$GITHUB_ENV"
 
       - name: Check go mod tidy
         run: |
-          cp go.mod "$RUNNER_TEMP/go.mod.before"
-          cp go.sum "$RUNNER_TEMP/go.sum.before"
-          for attempt in 1 2 3; do
-            if go mod tidy; then
-              break
-            fi
-            if [[ "$attempt" == "3" ]]; then
+          for module in . aop; do
+            cp "$module/go.mod" "$RUNNER_TEMP/go.mod.before"
+            cp "$module/go.sum" "$RUNNER_TEMP/go.sum.before"
+            for attempt in 1 2 3; do
+              if go -C "$module" mod tidy; then
+                break
+              fi
+              if [[ "$attempt" == "3" ]]; then
+                exit 1
+              fi
+              echo "go mod tidy in $module failed, retrying ($attempt/3)..."
+              sleep $((attempt * 5))
+            done
+            if ! cmp -s "$module/go.mod" "$RUNNER_TEMP/go.mod.before" || \
+               ! cmp -s "$module/go.sum" "$RUNNER_TEMP/go.sum.before"; then
+              echo "::error::$module/go.mod or go.sum is not tidy. Run 'go -C $module mod tidy' and commit the result."
+              diff -u "$RUNNER_TEMP/go.mod.before" "$module/go.mod" || true
+              diff -u "$RUNNER_TEMP/go.sum.before" "$module/go.sum" | head -30 || true
               exit 1
             fi
-            echo "go mod tidy failed, retrying ($attempt/3)..."
-            sleep $((attempt * 5))
           done
-          if ! cmp -s go.mod "$RUNNER_TEMP/go.mod.before" || \
-             ! cmp -s go.sum "$RUNNER_TEMP/go.sum.before"; then
-            echo "::error::go.mod or go.sum is not tidy. Run 'go mod tidy' and commit the result."
-            diff -u "$RUNNER_TEMP/go.mod.before" go.mod || true
-            diff -u "$RUNNER_TEMP/go.sum.before" go.sum | head -30 || true
-            exit 1
-          fi
-
-      - name: Check AOP module tidy
-        working-directory: aop
-        run: |
-          cp go.mod "$RUNNER_TEMP/aop.go.mod.before"
-          cp go.sum "$RUNNER_TEMP/aop.go.sum.before"
-          for attempt in 1 2 3; do
-            if go mod tidy; then
-              break
-            fi
-            if [[ "$attempt" == "3" ]]; then
-              exit 1
-            fi
-            echo "aop go mod tidy failed, retrying ($attempt/3)..."
-            sleep $((attempt * 5))
-          done
-          if ! cmp -s go.mod "$RUNNER_TEMP/aop.go.mod.before" || \
-             ! cmp -s go.sum "$RUNNER_TEMP/aop.go.sum.before"; then
-            echo "::error::aop/go.mod or aop/go.sum is not tidy. Run 'cd aop && go mod tidy' and commit the result."
-            diff -u "$RUNNER_TEMP/aop.go.mod.before" go.mod || true
-            diff -u "$RUNNER_TEMP/aop.go.sum.before" go.sum | head -30 || true
-            exit 1
-          fi
 
       - name: Check repository architecture and dependencies
         run: go test -count=1 ./pkg/internal/architecture ./core/resource ./core/extension ./core/registry ./exts ./cmd/agent
@@ -103,12 +81,6 @@ jobs:
       # browser builds use @cyber/cstx WASM.
       - name: Ensure cyber-scan does not depend on libcstx
         run: |
-          if CGO_ENABLED=0 go list -deps \
-            -tags "$STANDARD_TAGS" ./cmd/cyber-scan \
-            | grep -q '^github.com/chainreactors/libcstx/go$'; then
-            echo "::error::cyber-scan reaches the dormant native CSTX Extension"
-            exit 1
-          fi
           for cgo in 0 1; do
             if CGO_ENABLED="$cgo" go list -deps \
               -tags "$STANDARD_TAGS" ./cmd/cyber-scan \
@@ -147,9 +119,8 @@ jobs:
       # no longer matches exts/record.
       - name: Link the record edition against the pinned native SDK
         run: |
-          bash .github/native/sdk.sh fetch record linux amd64
-          export "$(bash .github/native/sdk.sh env record linux amd64)"
-          CGO_ENABLED="$RECORD_CGO" go build -tags "$RECORD_TAGS" -o /dev/null ./cmd/cyber-scan
+          make record RECORD_BIN="$RUNNER_TEMP/cyber-scan-record"
+          .github/native/sdk.sh fetch record linux arm64
 
       - name: Run go vet
         run: go vet ./...
@@ -164,21 +135,11 @@ jobs:
           git diff --ignore-submodules=dirty --exit-code -- \
             .gitmodules tools/templates web/frontend/cyber-ui
 
-      # release-build.yml drives `goreleaser build` from this file, so a field
-      # this repository cannot spell correctly would otherwise surface for the
-      # first time during a release.
-      - name: Check the release build definition
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          version: v2.13.0
-          args: check
-
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9.3.0
         with:
           version: v2.12.2
           args: --timeout=8m
-          skip-cache: ${{ env.ACT == 'true' }}
 
   test:
     runs-on: ubuntu-22.04
@@ -193,7 +154,6 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: ${{ env.ACT != 'true' }}
 
       - name: Load the build editions
         run: grep -Ev '^[[:space:]]*(#|$)' editions.env >> "$GITHUB_ENV"
@@ -211,14 +171,10 @@ jobs:
 
       - name: Run unit tests with coverage
         run: |
-          test_args=(-timeout 5m)
-          if [[ "${ACT:-}" == "true" ]]; then
-            test_args=(-timeout 10m -p 4)
-          fi
           package_list="$(go list ./...)"
           # The product-process harness is intentionally manual-only.
           mapfile -t packages < <(printf '%s\n' "$package_list" | grep -v '^github.com/chainreactors/cyber/cmd/harness\(/\|$\)')
-          go test -race -count=1 "${test_args[@]}" \
+          go test -race -count=1 -timeout 5m \
             -coverprofile=coverage.out \
             -covermode=atomic \
             "${packages[@]}"
@@ -256,7 +212,7 @@ jobs:
           fi
 
       - name: Upload coverage artifact
-        if: ${{ always() && env.ACT != 'true' }}
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: coverage-report
@@ -278,7 +234,6 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: ${{ env.ACT != 'true' }}
 
       - name: Load the build editions
         shell: bash
@@ -306,6 +261,13 @@ jobs:
         env:
           CGO_ENABLED: "1"
 
+      - name: Link the record edition against the pinned native SDK on Windows
+        shell: bash
+        run: |
+          .github/native/sdk.sh fetch record windows amd64
+          export "$(.github/native/sdk.sh env record windows amd64)"
+          CGO_ENABLED="$RECORD_CGO" go build -tags "$RECORD_TAGS" -o "$RUNNER_TEMP/cyber-scan-record.exe" ./cmd/cyber-scan
+
   scanner-functional:
     runs-on: ubuntu-22.04
     needs: test
@@ -319,7 +281,6 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: ${{ env.ACT != 'true' }}
 
       - name: Load the build editions
         run: grep -Ev '^[[:space:]]*(#|$)' editions.env >> "$GITHUB_ENV"
@@ -374,7 +335,6 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: ${{ env.ACT != 'true' }}
 
       - name: Load the build editions
         run: grep -Ev '^[[:space:]]*(#|$)' editions.env >> "$GITHUB_ENV"
@@ -428,7 +388,6 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: ${{ env.ACT != 'true' }}
 
       - name: Load the build editions
         run: grep -Ev '^[[:space:]]*(#|$)' editions.env >> "$GITHUB_ENV"
@@ -437,7 +396,7 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: ${{ env.ACT != 'true' && 'npm' || '' }}
+          cache: npm
           cache-dependency-path: web/frontend/package-lock.json
 
       - name: Set up protoc 35.1
@@ -544,13 +503,3 @@ jobs:
           go test -race -count=1 ./...
           go vet ./...
           CGO_ENABLED=0 go build .
-      - name: Check six audit build targets
-        if: runner.os == 'Linux'
-        working-directory: cmd/audit
-        shell: bash
-        run: |
-          for system in linux darwin windows; do
-            for arch in amd64 arm64; do
-              GOOS="$system" GOARCH="$arch" CGO_ENABLED=0 go build -o "$RUNNER_TEMP/cyber-audit-$system-$arch" .
-            done
-          done

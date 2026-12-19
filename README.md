@@ -110,7 +110,7 @@ Run these commands from the repository root. Outputs go to `bin/`; Windows binar
 | Command | Output | Capabilities | Frontend required |
 | --- | --- | --- | --- |
 | `make` / `make standard` | `bin/cyber-scan` | Agent, core scanners, proxy, Skills and IOA | No |
-| `make full` / `make web-build` | `bin/cyber-harness` | Main Web Hub for peer execution nodes | Yes |
+| `make full` | `bin/cyber-harness` | Main Web Hub for peer execution nodes | Yes |
 | `make audit` | `bin/cyber-audit` | Source-code and binary audit; built from the independent `cmd/audit` module | No |
 | `make agent` | `bin/agent` | Local Agent, files, terminal, Skills and local subagents | No |
 | `make all` | `bin/cyber-scan`, `bin/agent` and `bin/cyber-harness` | Scan node, minimal Agent and main Hub | Yes |
@@ -124,7 +124,7 @@ make
 make full
 ```
 
-These targets use `CGO_ENABLED=0`. `make full` and `make web-build` build the main `cyber-harness` program with Web; `make web` also starts it. `cyber-scan`, RE and audit are peer execution products. The repository currently ships scan and audit nodes. Build tags are maintained in [editions.env](editions.env), and build steps in [Makefile](Makefile). Native recording extends the scan node through `make record`, requires CGO and its SDK, and has separate [build instructions](docs/record.md).
+These targets use `CGO_ENABLED=0`. `make full` builds the main `cyber-harness` program with Web; `make web` also starts it. `cyber-scan`, RE and audit are peer execution products. The repository currently ships scan and audit nodes. Build tags are maintained in [editions.env](editions.env), and build steps in [Makefile](Makefile). Native recording extends the scan node through `make record`, requires CGO and its SDK, and has separate [build instructions](docs/record.md).
 
 ### Build the minimal local Agent
 

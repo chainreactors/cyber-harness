@@ -1,7 +1,8 @@
 *.sh text eol=lf
 *.go text eol=lf
-# A CR would land inside the tag values and produce tags that match nothing.
-editions.env text eol=lf
+# A CR would land inside env values or fail byte-exact ABI header checks on Windows.
+*.env text eol=lf
+*.h text eol=lf
 *.golden text eol=lf
 go.mod text eol=lf
 go.sum text eol=lf
