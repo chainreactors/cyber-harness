@@ -90,7 +90,9 @@ func Serve(ctx context.Context, config Config) (resultErr error) {
 }
 
 // SPAFileServer serves fingerprinted assets with immutable caching and keeps
-// the entry document fresh for routes handled by the browser.
+// the entry document fresh for routes handled by the browser. A binary built
+// before the frontend has no entry document; it says so instead of serving an
+// empty directory listing.
 func SPAFileServer(fsys fs.FS) http.HandlerFunc {
 	indexBytes, _ := fs.ReadFile(fsys, "index.html")
 	files := http.FileServer(http.FS(fsys))
@@ -106,14 +108,12 @@ func SPAFileServer(fsys fs.FS) http.HandlerFunc {
 				return
 			}
 		}
-		if len(indexBytes) > 0 {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-cache")
-			_, _ = w.Write(indexBytes)
+		if len(indexBytes) == 0 {
+			http.Error(w, "web UI is not embedded: build web/frontend before compiling cyber-harness (see README, Build and embed)", http.StatusServiceUnavailable)
 			return
 		}
-		r = r.Clone(r.Context())
-		r.URL.Path = "/"
-		files.ServeHTTP(w, r)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(indexBytes)
 	}
 }
