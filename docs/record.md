@@ -97,7 +97,7 @@ The recorder SDK supports Linux amd64/arm64 and Windows amd64. `make record`
 therefore fails on macOS, and on Windows it needs MinGW-w64 so that `gcc` can
 link the MSVC-incompatible static archive.
 
-`RECORD_ARCH` picks the SDK architecture, `CYBER_RECORD_PREFIX` overrides the
+`GOARCH` picks the SDK architecture, `CYBER_RECORD_PREFIX` overrides the
 cache directory, and `CYBER_NATIVE_URL` points downloads at a mirror.
 
 ## Validation

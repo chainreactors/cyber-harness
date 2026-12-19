@@ -37,7 +37,7 @@ make ARSENAL_EMBED=1 ARSENAL_CONFIG=path/to/tools.yaml
 
 cyber-scan 默认只包含 ripgrep；audit 使用 `AUDIT_ARSENAL_CONFIG` 覆盖选择清单。`ARSENAL_EMBED` 与扫描模板的 `EMBED` 开关独立，也可同时设置。普通构建只生成工具元数据，不下载二进制。最小 `agent` 发行版没有 arsenal 扩展。
 
-两个构建模式都从同一选择清单生成 `bundle_spec_generated.go`，供运行时预检与安装使用。该小文件纳入版本控制，普通 `go build` 无需先下载工具。修改 YAML 后，`make` 会自动更新；直接调用 `go build` 时，先运行 `make arsenal-spec audit-arsenal-spec`。无需在 Go 中重复维护工具版本或解析构建 YAML。
+两个构建模式都从同一选择清单生成 `bundle_spec_generated.go`，供运行时预检与安装使用。该小文件纳入版本控制，普通 `go build` 无需先下载工具。修改 YAML 后运行 `go generate ./cmd/cyber-scan` 与 `go -C cmd/audit generate ./internal/toolchain` 并提交结果；元数据过期时 `TestArsenalMetadataCurrent` 会失败。无需在 Go 中重复维护工具版本或解析构建 YAML。
 
 构建分为资源准备和编译两步，也可以分别执行。下面的 cyber-scan 示例使用标准版标签，与 `make standard` 的能力组合一致，无需前端；完整构建入口见[构建说明](../README_CN.md#构建源码发行版)。在仓库根目录的 PowerShell 中执行：
 

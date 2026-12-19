@@ -193,7 +193,7 @@ race 检查覆盖测试驱动；应用子进程按 [editions.env](../../editions
 ```sh
 go test -tags live_llm -run '^TestLiveLLM' -count=1 -v -timeout 8m ./cmd/harness/...
 # 只运行多 AI IOA 场景
-make harness-llm-ioa
+go test -tags live_llm -run '^TestLiveLLMMultiAgentIOAThreadAndIsolation$' -count=1 -v -timeout 5m ./cmd/harness/...
 ```
 
 `live_llm` 是显式测试选择，`TestLiveLLM*` 缺少模型配置时直接失败；JEV 的真实验证还需按对应测试设置运行开关。

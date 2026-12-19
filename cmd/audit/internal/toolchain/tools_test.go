@@ -18,7 +18,7 @@ func TestToolMetadataCurrent(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(spec, ToolSpec) {
-		t.Fatal("tool metadata is stale; run make audit-arsenal-spec")
+		t.Fatal("tool metadata is stale; run go generate ./internal/toolchain in cmd/audit")
 	}
 	for _, os := range []string{"windows", "linux", "darwin"} {
 		for _, arch := range []string{"amd64", "arm64"} {

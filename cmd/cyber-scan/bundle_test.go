@@ -27,7 +27,7 @@ func TestArsenalMetadataCurrent(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(spec, ToolSpec) {
-		t.Fatal("tool metadata is stale; run make arsenal-spec")
+		t.Fatal("tool metadata is stale; run go generate ./cmd/cyber-scan")
 	}
 }
 

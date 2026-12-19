@@ -43,9 +43,9 @@ GOWORK=off go mod download
 GOWORK=off go build -o cyber-audit .
 ```
 
-After editing the YAML files, run `make audit-arsenal-spec` from the root before
-a direct `go build`. `make audit` updates this metadata automatically, without
-downloading tools. Generated metadata is committed so a clean checkout builds.
+Generated metadata is committed so a clean checkout builds. After editing the
+YAML files, run `GOWORK=off go generate ./internal/toolchain` here and commit the
+result; `TestArsenalMetadataCurrent` fails while it is stale.
 
 PowerShell: `$env:GOWORK = 'off'; go build -o cyber-audit.exe .`.
 The nested module is `github.com/chainreactors/cyber/cmd/audit`. Relative replacements
