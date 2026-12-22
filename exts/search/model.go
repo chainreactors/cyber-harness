@@ -59,8 +59,44 @@ func newModelSearch(cfg provider.ProviderConfig) (*modelSearch, error) {
 	return &modelSearch{config: cfg, client: &http.Client{Transport: transport, Timeout: timeout}}, nil
 }
 
+type Response = searchResponse
+
+func Search(ctx context.Context, cfg provider.ProviderConfig, query string, maxResults int) (*Response, error) {
+	search, err := newModelSearch(cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer search.client.CloseIdleConnections()
+	return search.results(ctx, query, maxResults)
+}
+
 // search matches the tool's callback directly, including the source formatting.
 func (s *modelSearch) search(ctx context.Context, query string, maxResults int) (string, error) {
+	response, err := s.results(ctx, query, maxResults)
+	if err != nil {
+		return "", err
+	}
+	var text strings.Builder
+	fmt.Fprintf(&text, "Web search results for: %s\n\n", query)
+	if len(response.Results) == 0 && response.Summary == "" {
+		text.WriteString("No results found.\n")
+	}
+	for index, result := range response.Results {
+		fmt.Fprintf(&text, "[%d] %s\n    URL: %s\n", index+1, result.Title, result.URL)
+		if result.Summary != "" {
+			fmt.Fprintf(&text, "    %s\n", result.Summary)
+		}
+		text.WriteByte('\n')
+	}
+	if response.Summary != "" {
+		text.WriteString("Summary:\n")
+		text.WriteString(response.Summary)
+		text.WriteByte('\n')
+	}
+	return text.String(), nil
+}
+
+func (s *modelSearch) results(ctx context.Context, query string, maxResults int) (*searchResponse, error) {
 	if maxResults <= 0 {
 		maxResults = 5
 	}
@@ -70,7 +106,7 @@ func (s *modelSearch) search(ctx context.Context, query string, maxResults int) 
 	endpoint := deepSeekSearchEndpoint(s.config)
 	deepseek := endpoint != ""
 	if !deepseek && s.disabled.Load() {
-		return "", fmt.Errorf("provider does not support server-side web search")
+		return nil, fmt.Errorf("provider does not support server-side web search")
 	}
 	var payload any
 	headers := make(http.Header)
@@ -83,7 +119,7 @@ func (s *modelSearch) search(ctx context.Context, query string, maxResults int) 
 	switch {
 	case deepseek:
 		if strings.TrimSpace(query) == "" || utf8.RuneCountInString(query) > 128 {
-			return "", fmt.Errorf("DeepSeek web search query must contain 1-128 Unicode characters and must not be all whitespace")
+			return nil, fmt.Errorf("DeepSeek web search query must contain 1-128 Unicode characters and must not be all whitespace")
 		}
 		payload = map[string]any{"query": query, "count": maxResults}
 	case protocol == provider.ProviderAnthropic:
@@ -109,11 +145,11 @@ func (s *modelSearch) search(ctx context.Context, query string, maxResults int) 
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("marshal search request: %w", err)
+		return nil, fmt.Errorf("marshal search request: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("create search request: %w", err)
+		return nil, fmt.Errorf("create search request: %w", err)
 	}
 	req.Header = headers
 	// Preserve the existing unsupported-provider cache for model-backed search.
@@ -126,15 +162,15 @@ func (s *modelSearch) search(ctx context.Context, query string, maxResults int) 
 	}()
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("search HTTP request: %w", err)
+		return nil, fmt.Errorf("search HTTP request: %w", err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("read search response: %w", err)
+		return nil, fmt.Errorf("read search response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", &provider.APIError{StatusCode: resp.StatusCode, Message: string(data), Header: resp.Header.Clone()}
+		return nil, &provider.APIError{StatusCode: resp.StatusCode, Message: string(data), Header: resp.Header.Clone()}
 	}
 	switch {
 	case deepseek:
@@ -145,24 +181,7 @@ func (s *modelSearch) search(ctx context.Context, query string, maxResults int) 
 		response, err = parseOpenAIWebSearchResponse(data, maxResults)
 	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	var text strings.Builder
-	fmt.Fprintf(&text, "Web search results for: %s\n\n", query)
-	if len(response.Results) == 0 && response.Summary == "" {
-		text.WriteString("No results found.\n")
-	}
-	for index, result := range response.Results {
-		fmt.Fprintf(&text, "[%d] %s\n    URL: %s\n", index+1, result.Title, result.URL)
-		if result.Summary != "" {
-			fmt.Fprintf(&text, "    %s\n", result.Summary)
-		}
-		text.WriteByte('\n')
-	}
-	if response.Summary != "" {
-		text.WriteString("Summary:\n")
-		text.WriteString(response.Summary)
-		text.WriteByte('\n')
-	}
-	return text.String(), nil
+	return response, nil
 }

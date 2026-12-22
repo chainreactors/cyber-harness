@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"io/fs"
 	"strings"
 
 	"github.com/chainreactors/cyber/agent/skills"
@@ -22,6 +23,8 @@ type Extension struct {
 }
 
 func New(options passive.Config) *Extension { return &Extension{options: options} }
+
+func Docs() fs.FS { return docs }
 
 // Load installs the passive command and its documentation only when at least
 // one source is configured, so an unconfigured host exposes neither.

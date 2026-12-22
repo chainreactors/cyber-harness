@@ -258,6 +258,11 @@ func (e *Extension) Load(scope *extension.Scope) error {
 	if err := extension.Add(scope, values...); err != nil {
 		return err
 	}
+	if e.engines != nil {
+		if err := extension.Provide[*engine.Set](scope, e.engines); err != nil {
+			return err
+		}
+	}
 	return extension.Provide[*Availability](scope, availability(values, e.engines))
 }
 
