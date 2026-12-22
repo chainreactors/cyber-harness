@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,8 @@ const (
 	dragByUsage       = "playwright drag-by: usage: playwright drag-by <session> <selector> <dx> [dy] [--steps N]"
 	defaultDragSteps  = 20
 	dragStepInterval  = 10 * time.Millisecond
+	dragCurveRatio    = 0.04
+	dragMaxCurvePx    = 8.0
 	boundingBoxScript = `() => {
 	const r = this.getBoundingClientRect();
 	const box = {x: r.x, y: r.y, width: r.width, height: r.height};
@@ -81,6 +84,14 @@ func parseDragByOpts(args []string) (dragByOpts, error) {
 	return opts, nil
 }
 
+func dragByOffset(offset, curve proto.Point, t float64) proto.Point {
+	remaining := 1 - t
+	progress := 1 - remaining*remaining*remaining
+	envelope := 4 * progress * (1 - progress)
+	jitter := 0.12*math.Sin(6*math.Pi*t) + 0.06*math.Sin(14*math.Pi*t)
+	return offset.Scale(progress).Add(curve.Scale(envelope * (1 + jitter)))
+}
+
 func (c *Command) execDragBy(ctx context.Context, args []string) (string, error) {
 	opts, err := parseDragByOpts(args)
 	if err != nil {
@@ -100,12 +111,14 @@ func (c *Command) execDragBy(ctx context.Context, args []string) (string, error)
 		}
 		mouse := page.Mouse
 		start := mouse.Position()
+		perpendicular := proto.Point{X: -opts.offset.Y, Y: opts.offset.X}
+		curve := perpendicular.Scale(min(dragCurveRatio, dragMaxCurvePx/math.Hypot(opts.offset.X, opts.offset.Y)))
 		if err := mouse.Down(proto.InputMouseButtonLeft, 1); err != nil {
 			return "", fmt.Errorf("playwright drag-by: %w", err)
 		}
 		for i := 1; i <= opts.steps; i++ {
 			time.Sleep(dragStepInterval)
-			if err := mouse.MoveTo(start.Add(opts.offset.Scale(float64(i) / float64(opts.steps)))); err != nil {
+			if err := mouse.MoveTo(start.Add(dragByOffset(opts.offset, curve, float64(i)/float64(opts.steps)))); err != nil {
 				_ = mouse.Up(proto.InputMouseButtonLeft, 1)
 				return "", fmt.Errorf("playwright drag-by: %w", err)
 			}

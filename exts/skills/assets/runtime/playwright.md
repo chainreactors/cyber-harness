@@ -125,7 +125,7 @@ playwright fill <session> <selector> <value>
 playwright type <session> <selector> <text>
 playwright press <session> <selector> <key>
 playwright hover <session> <selector>
-playwright drag-by <session> <selector> <dx> [dy] [--steps N]   # Press at the element center, move dx/dy CSS pixels in N steps (default 20), release; real mouse events
+playwright drag-by <session> <selector> <dx> [dy] [--steps N]   # Press at the element center, follow a decelerating curve with micro-jitter for dx/dy CSS pixels in N steps (default 20), release; real mouse events
 playwright select-option <session> <selector> <value>
 playwright check <session> <selector>
 playwright uncheck <session> <selector>
