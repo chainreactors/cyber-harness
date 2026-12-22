@@ -731,6 +731,7 @@ func (t *BashTool) classifyTmuxControl(command string, shell ShellInfo) string {
 const (
 	tmuxControlKind     = "tmux-control"
 	tmuxFullCaptureKind = "tmux-capture-full"
+	TmuxFullCaptureKind = tmuxFullCaptureKind
 )
 
 func isTmuxControlKind(kind string) bool {

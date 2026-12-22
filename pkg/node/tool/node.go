@@ -94,9 +94,13 @@ func Run(ctx context.Context, cfg Config) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		started := time.Now()
 		err := runConnection(ctx, cfg, instanceID)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if time.Since(started) >= websocketPingPeriod {
+			attempt = 0
 		}
 		delay := retryDelay(attempt)
 		cfg.Logger.Warnf("tool node connection lost, retrying in %s: %v", delay, err)

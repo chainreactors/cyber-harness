@@ -6,6 +6,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 
 	aop "github.com/chainreactors/cyber/aop"
 	operationpb "github.com/chainreactors/cyber/aop/operation"
@@ -16,6 +17,8 @@ import (
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"google.golang.org/protobuf/proto"
 )
+
+var callHandlerDrainTimeout = 10 * time.Second
 
 type CallHandler struct {
 	Executor coretool.Executor
@@ -164,5 +167,15 @@ func (h *CallHandler) Close() {
 		state.cancel()
 	}
 	h.mu.Unlock()
-	h.workers.Wait()
+	done := make(chan struct{})
+	go func() {
+		h.workers.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(callHandlerDrainTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }
