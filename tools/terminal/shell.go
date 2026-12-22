@@ -245,6 +245,16 @@ func (t *BashTool) nativeShellAttachment(parentCtx context.Context, command stri
 			drainBridge(nil)
 			return nil, err
 		}
+		if wrap := coretool.ShellProcessWrapperFromContext(parentCtx); wrap != nil {
+			release, err := wrap(cmd)
+			if err != nil {
+				cleanupScript()
+				drainBridge(nil)
+				return nil, err
+			}
+			removeScript := cleanupScript
+			cleanupScript = func() { removeScript(); release() }
+		}
 
 		var cleanupClosers []io.Closer
 		closeCleanup := func() {

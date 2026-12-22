@@ -19,3 +19,16 @@ type externalCommandRunnerKey struct{}
 func ContextWithExternalCommandRunner(ctx context.Context, run ExternalCommandRunner) context.Context {
 	return context.WithValue(ctx, externalCommandRunnerKey{}, run)
 }
+
+type ShellProcessWrapper func(*exec.Cmd) (func(), error)
+
+type shellProcessWrapperKey struct{}
+
+func ContextWithShellProcessWrapper(ctx context.Context, wrap ShellProcessWrapper) context.Context {
+	return context.WithValue(ctx, shellProcessWrapperKey{}, wrap)
+}
+
+func ShellProcessWrapperFromContext(ctx context.Context) ShellProcessWrapper {
+	wrap, _ := ctx.Value(shellProcessWrapperKey{}).(ShellProcessWrapper)
+	return wrap
+}
