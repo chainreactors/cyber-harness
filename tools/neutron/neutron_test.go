@@ -686,3 +686,220 @@ http:
 		t.Fatalf("local -t hex.yaml did not match (possible double-compile): stdout=%q stderr=%q", stdout, stderr)
 	}
 }
+
+func TestNeutronUnmatchedHTTPAndNonHTTPExchangeAndErrorJSON(t *testing.T) {
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		w.Header().Set("X-Guard-Decision", "deny")
+		w.WriteHeader(nethttp.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	httpTmplPath := filepath.Join(dir, "http-repro.yaml")
+	if err := os.WriteFile(httpTmplPath, []byte(`id: http-repro
+info:
+  name: HTTP Repro
+  severity: high
+http:
+  - method: GET
+    path:
+      - '{{BaseURL}}/admin/export'
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        words:
+          - secret-export
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := New(newTestNeutronEngine(t, testTemplate("placeholder", "info", "test")), nil)
+	var stdout, stderr bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-t", httpTmplPath, "-i", srv.URL, "-j", "--all"},
+		Dir:    dir,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("neutron unmatched HTTP failed: %v", err)
+	}
+	var httpRecord struct {
+		Matched          bool   `json:"matched"`
+		Request          string `json:"request"`
+		Response         string `json:"response"`
+		Error            string `json:"error"`
+		ProtocolComplete bool   `json:"protocol_complete"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &httpRecord); err != nil {
+		t.Fatalf("decode unmatched HTTP JSON %q: %v", stdout.String(), err)
+	}
+	if httpRecord.Matched {
+		t.Fatalf("expected matched=false, got %+v", httpRecord)
+	}
+	if httpRecord.Error != "" {
+		t.Fatalf("expected empty error, got %q", httpRecord.Error)
+	}
+	if !strings.Contains(httpRecord.Request, "GET ") || !strings.Contains(httpRecord.Request, "/admin/export") {
+		t.Fatalf("expected backfilled raw request, got %q", httpRecord.Request)
+	}
+	if !strings.Contains(httpRecord.Response, "403 Forbidden") || !strings.Contains(httpRecord.Response, `{"error":"forbidden"}`) {
+		t.Fatalf("expected backfilled 403 raw response, got %q", httpRecord.Response)
+	}
+	if httpRecord.ProtocolComplete {
+		t.Fatalf("expected protocol_complete=false for HTTP template")
+	}
+
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+
+	stdout.Reset()
+	stderr.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-t", httpTmplPath, "-i", "http://" + closedAddr, "-j", "--all", "--timeout", "2"},
+		Dir:    dir,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("neutron unreachable HTTP failed: %v", err)
+	}
+	var errRecord struct {
+		Matched bool   `json:"matched"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &errRecord); err != nil {
+		t.Fatalf("decode unreachable HTTP JSON %q: %v", stdout.String(), err)
+	}
+	if errRecord.Matched || strings.TrimSpace(errRecord.Error) == "" {
+		t.Fatalf("expected matched=false and non-empty error for unreachable target, got %+v", errRecord)
+	}
+
+	tlsSrv := httptest.NewTLSServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		w.WriteHeader(nethttp.StatusOK)
+	}))
+	defer tlsSrv.Close()
+
+	sslTmplPath := filepath.Join(dir, "ssl-repro.yaml")
+	if err := os.WriteFile(sslTmplPath, []byte(`id: ssl-repro
+info:
+  name: SSL Repro
+  severity: medium
+ssl:
+  - address: '{{Host}}:{{Port}}'
+    matchers:
+      - type: word
+        words:
+          - nonexistent-weak-cert-marker
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-t", sslTmplPath, "-i", tlsSrv.Listener.Addr().String(), "-j", "--all"},
+		Dir:    dir,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("neutron unmatched SSL failed: %v", err)
+	}
+	var sslRecord struct {
+		Matched          bool   `json:"matched"`
+		Response         string `json:"response"`
+		Error            string `json:"error"`
+		ProtocolComplete bool   `json:"protocol_complete"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &sslRecord); err != nil {
+		t.Fatalf("decode unmatched SSL JSON %q: %v", stdout.String(), err)
+	}
+	if sslRecord.Matched || sslRecord.Error != "" || !sslRecord.ProtocolComplete || strings.TrimSpace(sslRecord.Response) == "" {
+		t.Fatalf("expected unmatched complete SSL probe with cert summary, got %+v", sslRecord)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-t", sslTmplPath, "-i", closedAddr, "-j", "--all"},
+		Dir:    dir,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("neutron closed SSL failed: %v", err)
+	}
+	var sslErrRecord struct {
+		Matched          bool   `json:"matched"`
+		Error            string `json:"error"`
+		ProtocolComplete bool   `json:"protocol_complete"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &sslErrRecord); err != nil {
+		t.Fatalf("decode closed SSL JSON %q: %v", stdout.String(), err)
+	}
+	if sslErrRecord.Matched || sslErrRecord.ProtocolComplete || strings.TrimSpace(sslErrRecord.Error) == "" {
+		t.Fatalf("expected failed SSL probe to report error and protocol_complete=false, got %+v", sslErrRecord)
+	}
+
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+	go func() {
+		conn, acceptErr := tcpLn.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 32)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write([]byte("-ERR NOAUTH Authentication required.\r\n"))
+	}()
+
+	netTmplPath := filepath.Join(dir, "net-repro.yaml")
+	if err := os.WriteFile(netTmplPath, []byte(`id: net-repro
+info:
+  name: Network Repro
+  severity: high
+network:
+  - inputs:
+      - data: "PING\r\n"
+    host:
+      - "{{Hostname}}"
+    read-size: 64
+    matchers:
+      - type: word
+        words:
+          - "+PONG"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-t", netTmplPath, "-i", tcpLn.Addr().String(), "-j", "--all"},
+		Dir:    dir,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("neutron unmatched network failed: %v", err)
+	}
+	var netRecord struct {
+		Matched          bool   `json:"matched"`
+		Error            string `json:"error"`
+		ProtocolComplete bool   `json:"protocol_complete"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &netRecord); err != nil {
+		t.Fatalf("decode unmatched network JSON %q: %v", stdout.String(), err)
+	}
+	if netRecord.Matched || netRecord.Error != "" || !netRecord.ProtocolComplete {
+		t.Fatalf("expected unmatched complete network probe, got %+v", netRecord)
+	}
+}

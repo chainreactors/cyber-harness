@@ -520,7 +520,7 @@ func runNeutron(
 				}
 			}
 			if shouldPrintNeutronResult(record, flags) {
-				line := formatNeutronResult(record, jsonOutput)
+				line := formatNeutronExecutionResult(record, result, jsonOutput)
 				sb.WriteString(line)
 				fmt.Fprint(stdout, line)
 			}
@@ -760,6 +760,34 @@ func shouldPrintNeutronResult(record *sdktypes.TemplateResult, flags neutronFlag
 		return record.Matched
 	}
 	return record.Matched
+}
+
+type neutronJSONOutput struct {
+	*sdktypes.TemplateResult
+	Extracted        bool     `json:"extracted,omitempty"`
+	Extracts         []string `json:"extracts,omitempty"`
+	Error            string   `json:"error,omitempty"`
+	ProtocolComplete bool     `json:"protocol_complete,omitempty"`
+}
+
+func formatNeutronExecutionResult(record *sdktypes.TemplateResult, exec *neutronExecutionItem, jsonOutput bool) string {
+	if !jsonOutput {
+		return formatNeutronResult(record, false)
+	}
+	payload := neutronJSONOutput{TemplateResult: record}
+	if exec != nil {
+		payload.Extracted = exec.Extracted
+		payload.Extracts = exec.Extracts
+		payload.ProtocolComplete = exec.ProtocolComplete
+		if exec.Err != nil {
+			payload.Error = exec.Err.Error()
+		}
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	return string(data) + "\n"
 }
 
 func formatNeutronResult(record *sdktypes.TemplateResult, jsonOutput bool) string {

@@ -15,6 +15,64 @@ import (
 
 var ErrNoNeutronTemplates = errors.New("no neutron templates selected")
 
+type NeutronResultObserver func(ctx context.Context, target string, result *neutron.ExecuteResult)
+
+type NeutronTemplateObserver func(ctx context.Context, target string, tmpl *templates.Template, matched bool, execErr error)
+
+type neutronObserverKey struct{}
+
+type neutronTemplateObserverKey struct{}
+
+func WithNeutronResultObserver(ctx context.Context, observer NeutronResultObserver) context.Context {
+	if observer == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, neutronObserverKey{}, observer)
+}
+
+func WithNeutronTemplateObserver(ctx context.Context, observer NeutronTemplateObserver) context.Context {
+	if observer == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, neutronTemplateObserverKey{}, observer)
+}
+
+func ObserveNeutronTemplate(ctx context.Context, target string, tmpl *templates.Template, matched bool, execErr error) {
+	if ctx == nil || ctx.Err() != nil || tmpl == nil {
+		return
+	}
+	if observer, ok := ctx.Value(neutronTemplateObserverKey{}).(NeutronTemplateObserver); ok && observer != nil {
+		observer(ctx, target, tmpl, matched, execErr)
+	}
+}
+
+func ObserveNeutronResult(ctx context.Context, target string, result *neutron.ExecuteResult) {
+	if ctx == nil || ctx.Err() != nil || result == nil {
+		return
+	}
+	if observer, ok := ctx.Value(neutronObserverKey{}).(NeutronResultObserver); ok && observer != nil {
+		observer(ctx, target, result)
+	}
+	ObserveNeutronTemplate(ctx, target, result.Template(), result.Matched(), result.Error())
+}
+
+func DrainNeutronStream(ctx context.Context, target string, input <-chan sdktypes.Result, out chan<- *neutron.ExecuteResult) {
+	for result := range input {
+		if ctx != nil && ctx.Err() != nil {
+			continue
+		}
+		execResult, ok := result.(*neutron.ExecuteResult)
+		if !ok || execResult == nil {
+			continue
+		}
+		ObserveNeutronResult(ctx, target, execResult)
+		select {
+		case out <- execResult:
+		case <-ctx.Done():
+		}
+	}
+}
+
 type NeutronOptions struct {
 	Target       string
 	Fingers      []string
@@ -48,9 +106,12 @@ func NeutronExecuteStream(ctx context.Context, eng *neutron.Engine, index *assoc
 	}
 
 	return forwardResults(ctx, resultCh, func(result sdktypes.Result) (*neutron.ExecuteResult, bool) {
-
 		value, ok := result.(*neutron.ExecuteResult)
-		return value, ok && value != nil
+		if !ok || value == nil {
+			return nil, false
+		}
+		ObserveNeutronResult(ctx, opts.Target, value)
+		return value, true
 	}, nil), nil
 }
 
