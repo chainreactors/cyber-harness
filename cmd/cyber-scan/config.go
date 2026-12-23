@@ -29,6 +29,7 @@ type appConfig struct {
 	ReconCredentials  map[string]string
 	Gateway           cfg.Values
 	ProxyService      string
+	KeenableKey       string
 	TavilyKeys        string
 	PlaywrightSession string
 	OptionalTools     []string
@@ -51,7 +52,7 @@ func configFromOption(option *cfg.Option, providerMode provider.StartupMode, ses
 	if err != nil {
 		return config{}, err
 	}
-	searchKeys, err := searchext.ReadKeys(option)
+	search, err := searchext.Read(option)
 	if err != nil {
 		return config{}, err
 	}
@@ -89,7 +90,8 @@ func configFromOption(option *cfg.Option, providerMode provider.StartupMode, ses
 			},
 			Recon: recon, ReconCredentials: passiveconfig.UncoverCredentials(envLookup(option)),
 			Gateway: services, ProxyService: proxyService,
-			TavilyKeys:        tavilyKeys(recon.TavilyKey, searchKeys),
+			KeenableKey:       search.KeenableKey,
+			TavilyKeys:        tavilyKeys(recon.TavilyKey, search.TavilyKeys),
 			PlaywrightSession: option.PlaywrightSession, OptionalTools: option.Tools,
 			MitmCapture: hub.Mitm, TrafficStorage: option.TrafficOptions,
 			Logger: logger, CLISkillPaths: cfg.LocalSkillPaths(option.Skills),
