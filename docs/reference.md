@@ -486,6 +486,7 @@ scan:
 | `CYBER_CYBERHUB_URL` | Cyberhub URL |
 | `CYBER_CYBERHUB_KEY` | Cyberhub API key |
 | `CYBER_CYBERHUB_MODE` | Cyberhub 资源模式 |
+| `KEENABLE_API_KEY` | Keenable Web Search API key；设置后优先于 Tavily |
 | `TAVILY_API_KEY` | Tavily Web Search API key，多个 key 可逗号分隔 |
 | `HUNTER_API_KEY` | Hunter API key |
 | `RECON_PROXY` | 被动测绘出站代理 |

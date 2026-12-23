@@ -46,8 +46,9 @@ func (e *Extension) Load(scope *extension.Scope) error {
 	if backend.Keys == "" {
 		backend.Keys = e.config.TavilyKeys
 	}
+	backend.KeenableKey = e.config.KeenableKey
 	backend.Proxy = proxy
-	tavily := searchtools.New(backend)
+	upstreams := searchtools.New(backend)
 	fetch := searchtools.NewFetchCommand().WithProxy(proxy).WithProxyCA(proxyCA)
 	fetchCommand := coretool.Command{
 		Name: fetch.Name(), Usage: fetch.Usage(),
@@ -66,7 +67,7 @@ func (e *Extension) Load(scope *extension.Scope) error {
 			search = e.search.search
 		}
 	}
-	searchTool := searchtools.NewWebSearchTool(search, tavily)
+	searchTool := searchtools.NewWebSearchTool(search, upstreams)
 	entries := []coretool.Command{fetchCommand}
 	if err := scope.Init().Err(); err != nil {
 		return err

@@ -73,7 +73,7 @@ func (t *WebSearchTool) Execute(ctx context.Context, arguments string) (*aop.Too
 	}
 
 	message := "Live web search failed; no verified search results were obtained. Do not present model knowledge or guessed URLs as search findings."
-	message += "\nUse another available source, or explain that live search is unavailable. Configure a working search provider, Tavily API key (--tavily-key, TAVILY_API_KEY, search.tavily_keys), or network access for the fallback before retrying."
+	message += "\nUse another available source, or explain that live search is unavailable. Configure a working search provider, Keenable API key (KEENABLE_API_KEY, search.keenable_key), Tavily API key (--tavily-key, TAVILY_API_KEY, search.tavily_keys), or network access for the fallback before retrying."
 	if len(failures) == 0 {
 		return nil, errors.New(message)
 	}

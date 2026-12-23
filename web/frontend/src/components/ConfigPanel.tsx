@@ -32,7 +32,7 @@ interface ConfigFormState {
   cyberhub: { url: string; key: string; mode: string; proxy: string; mitm?: boolean }
   recon: { hunter_api_key: string; proxy: string; limit?: number }
   scan: { verify: string }
-  search: { tavily_keys: string }
+  search: { keenable_key: string; tavily_keys: string }
   ioa: { url: string; token: string; space: string }
   agent: NonNullable<DistributeConfig['agent']>
   traffic: DistributeConfig['traffic']
@@ -122,7 +122,7 @@ function emptyForm(name: string): ConfigFormState {
     cyberhub: { url: '', key: '', mode: '', proxy: '' },
     recon: { hunter_api_key: '', proxy: '' },
     scan: { verify: '' },
-    search: { tavily_keys: '' },
+    search: { keenable_key: '', tavily_keys: '' },
     ioa: { url: '', token: '', space: '' },
     agent: create(AgentConfigSchema),
     traffic: undefined,
@@ -172,7 +172,7 @@ function statusToForm(cs: ConfigView): ConfigFormState {
     cyberhub: { url: typeof cyberhub.url === 'string' ? cyberhub.url : '', key: '', mode: typeof cyberhub.mode === 'string' ? cyberhub.mode : '', proxy: typeof cyberhub.proxy === 'string' ? cyberhub.proxy : '', mitm: typeof cyberhub.mitm === 'boolean' ? cyberhub.mitm : undefined },
     recon: { hunter_api_key: '', proxy: typeof recon.proxy === 'string' ? recon.proxy : '', limit: positiveInteger(typeof recon.limit === 'number' ? recon.limit : undefined) },
     scan: { verify: typeof scan.verify === 'string' ? scan.verify : '' },
-    search: { tavily_keys: '' },
+    search: { keenable_key: '', tavily_keys: '' },
     ioa: {
       url: typeof ioaValues.url === 'string' ? ioaValues.url : '',
       token: '',
@@ -206,7 +206,7 @@ function positiveIntegerFromInput(value: string): number | undefined {
 }
 
 // sectionStatus returns the readiness badges for the active settings section.
-// Each tab surfaces ITS OWN dependencies (Recon → FOFA/Hunter, Search → Tavily,
+// Each tab surfaces ITS OWN dependencies (Recon → FOFA/Hunter, Search → Keenable/Tavily,
 // IOA → token) instead of repeating the global "LLM ready" badge on every tab.
 // Local-only tabs (scan, agent) have no external dependency, so they return none
 // and only the global "config loaded" badge shows.
@@ -232,7 +232,10 @@ function sectionStatus(
         tag('Hunter', !!cs?.extensions.recon?.configuredSecrets.includes('hunter_api_key')),
       ]
     case 'search':
-      return [tag('Tavily', !!cs?.extensions.search?.configuredSecrets.includes('tavily_keys'))]
+      return [
+        tag('Keenable', !!cs?.extensions.search?.configuredSecrets.includes('keenable_key')),
+        tag('Tavily', !!cs?.extensions.search?.configuredSecrets.includes('tavily_keys')),
+      ]
     case 'guardrail':
       // The settings view contains stored values; an environment key stays server-side.
       return cs?.extensions.guardrail?.values?.provider === 'jev' && cs.extensions.jev?.configuredSecrets.includes('api_key') ? [tag('JEV', true)] : []
@@ -755,8 +758,12 @@ function SearchTab({ form, setForm, cs }: TabProps) {
   const { t } = useTranslation('config')
   return (
     <div className="grid gap-3">
+      <Field label={t('keenableKey')}>
+        <Input type="password" value={form.search.keenable_key} onChange={(e) => setForm((f) => ({ ...f, search: { ...f.search, keenable_key: e.target.value } }))}
+          placeholder={cs?.extensions.search?.configuredSecrets.includes('keenable_key') ? t('configuredKeep') : t('keenableHint')} />
+      </Field>
       <Field label={t('tavilyKeys')}>
-        <Input type="password" value={form.search.tavily_keys} onChange={(e) => setForm((f) => ({ ...f, search: { tavily_keys: e.target.value } }))}
+        <Input type="password" value={form.search.tavily_keys} onChange={(e) => setForm((f) => ({ ...f, search: { ...f.search, tavily_keys: e.target.value } }))}
           placeholder={cs?.extensions.search?.configuredSecrets.includes('tavily_keys') ? t('configuredKeep') : t('tavilyHint')} />
       </Field>
       <ConnTest section="search" form={form} />
@@ -910,7 +917,7 @@ function ConnTest({ section, form, label }: { section: string; form: ConfigFormS
 }
 
 const CHECK_LABELS: Record<string, string> = {
-  fofa: 'FOFA', hunter: 'Hunter', cyberhub: 'Cyberhub', tavily: 'Tavily', ioa: 'Server', jev: 'JEV',
+  fofa: 'FOFA', hunter: 'Hunter', cyberhub: 'Cyberhub', keenable: 'Keenable', tavily: 'Tavily', ioa: 'Server', jev: 'JEV',
 }
 
 function ConnCheckRow({ check }: { check: ConnectionCheck }) {

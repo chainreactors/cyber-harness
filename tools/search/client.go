@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -21,7 +22,7 @@ const (
 	maxNumResults     = 10
 )
 
-// Client searches through the configured Tavily and DuckDuckGo upstreams.
+// Client searches through the configured Keenable, Tavily and DuckDuckGo upstreams.
 type Client struct {
 	config     Config
 	client     *http.Client
@@ -32,6 +33,7 @@ type Client struct {
 
 // Config scopes upstream selection to this search client.
 type Config struct {
+	KeenableKey   string
 	Keys          string
 	BaseURL       string
 	DDGBaseURL    string
@@ -117,6 +119,25 @@ func (c *Client) Execute(ctx context.Context, args []string) (string, error) {
 		return "", err
 	}
 
+	// An explicit Tavily gateway pins search to that address.
+	if c.config.KeenableKey == "" || c.config.BaseURL != "" {
+		return c.searchTavilyOrDDG(ctx, query, num)
+	}
+	result, keenableErr := c.searchKeenable(ctx, query, num)
+	if keenableErr == nil {
+		return result, nil
+	}
+	if ctx.Err() != nil {
+		return "", keenableErr
+	}
+	result, err = c.searchTavilyOrDDG(ctx, query, num)
+	if err != nil {
+		return "", errors.Join(keenableErr, err)
+	}
+	return result, nil
+}
+
+func (c *Client) searchTavilyOrDDG(ctx context.Context, query string, num int) (string, error) {
 	if len(c.apiKeys) == 0 {
 		return c.searchDDG(ctx, query, num)
 	}

@@ -34,8 +34,8 @@ func configChecks(ctx context.Context, option *cfg.Option, online bool) []config
 	if reconErr == nil && recon.HunterAPIKey != "" {
 		selected = append(selected, passiveconfig.ConfigKey)
 	}
-	searchKeys, searchErr := searchext.ReadKeys(option)
-	if (reconErr == nil && recon.TavilyKey != "") || (searchErr == nil && searchKeys != "") {
+	search, searchErr := searchext.Read(option)
+	if (reconErr == nil && recon.TavilyKey != "") || (searchErr == nil && (search.KeenableKey != "" || search.TavilyKeys != "")) {
 		selected = append(selected, searchext.ConfigKey)
 	}
 	if services, err := gateway.Read(option); err == nil {

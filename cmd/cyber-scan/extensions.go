@@ -55,7 +55,7 @@ func extensions(config appConfig, loop agent.Loop, workDir string, proxy *proxye
 		return nil, err
 	}
 	discovery, passive := discoveryExtensions(config)
-	search := searchext.New(searchext.Options{TavilyKeys: config.TavilyKeys})
+	search := searchext.New(searchext.Options{KeenableKey: config.KeenableKey, TavilyKeys: config.TavilyKeys})
 	// Relay is a capability of its own: gateway creates its client, and the
 	// extension after gateway exposes it only when gateway.relay is set.
 	relay := relayext.New()

@@ -21,7 +21,8 @@ func SetDefaultKeys(keys string) func() {
 
 // Options holds web search configuration. It carries no flags.
 type Options struct {
-	TavilyKeys string `config:"tavily_keys" json:"tavily_keys" description:"Tavily API keys (comma-separated; empty falls back to DuckDuckGo)"`
+	KeenableKey string `config:"keenable_key" json:"keenable_key" description:"Keenable API key, used before Tavily (or env KEENABLE_API_KEY)"`
+	TavilyKeys  string `config:"tavily_keys" json:"tavily_keys" description:"Tavily API keys (comma-separated; empty falls back to DuckDuckGo)"`
 }
 
 // Section declares the search configuration section.
@@ -29,25 +30,34 @@ func Section() cfg.Section {
 	return cfg.Section{
 		Key:     ConfigKey,
 		New:     func() any { return &Options{TavilyKeys: DefaultTavilyKeys} },
-		Secrets: []string{"tavily_keys"},
+		Secrets: []string{"keenable_key", "tavily_keys"},
+		Environment: func(sources cfg.Sources) (map[string]any, map[string]any, error) {
+			if _, explicit := sources.CLI["keenable_key"]; explicit {
+				return nil, nil, nil
+			}
+			if key, ok := sources.LookupEnv("KEENABLE_API_KEY"); ok && key != "" {
+				return map[string]any{"keenable_key": key}, nil, nil
+			}
+			return nil, nil, nil
+		},
 	}
 }
 
-// ReadKeys decodes the tavily keys from a parsed option set.
-func ReadKeys(option *cfg.Option) (string, error) {
+// Read decodes the search section from a parsed option set.
+func Read(option *cfg.Option) (Options, error) {
 	if option == nil {
-		return DefaultTavilyKeys, nil
+		return Options{TavilyKeys: DefaultTavilyKeys}, nil
 	}
 	if option.Resolved != nil {
 		decoded, err := cfg.Get[*Options](option.Resolved, ConfigKey)
 		if err != nil {
-			return "", err
+			return Options{}, err
 		}
-		return decoded.TavilyKeys, nil
+		return *decoded, nil
 	}
 	raw, err := Section().Decode(option.Extensions[ConfigKey])
 	if err != nil {
-		return "", err
+		return Options{}, err
 	}
-	return raw.(*Options).TavilyKeys, nil
+	return *raw.(*Options), nil
 }
