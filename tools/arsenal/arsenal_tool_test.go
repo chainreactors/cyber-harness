@@ -249,6 +249,63 @@ func TestUsageOnNoArgs(t *testing.T) {
 	}
 }
 
+func TestListAndSearchFilterByPlatform(t *testing.T) {
+	cmd := newTestCmd(t)
+	entries := cmd.mgr.ListTools()
+
+	darwinIntel := crtm.Target{GOOS: "darwin", GOARCH: "amd64"}
+	out := formatEntryListFor(entries, cmd.mgr, darwinIntel, false)
+	if strings.Contains(out, "zword") || strings.Contains(out, "radare2") {
+		t.Fatalf("unsupported tools should be hidden by default on %s:\n%s", darwinIntel, out)
+	}
+	if !strings.Contains(out, "ddc") || !strings.Contains(out, "unavailable on darwin/amd64; use --all to show") {
+		t.Fatalf("expected supported tools and hidden-count footer on %s:\n%s", darwinIntel, out)
+	}
+
+	outAll := formatEntryListFor(entries, cmd.mgr, darwinIntel, true)
+	if !strings.Contains(outAll, "zword") || !strings.Contains(outAll, "[unsupported on darwin/amd64]") {
+		t.Fatalf("--all should list and annotate unsupported tools:\n%s", outAll)
+	}
+
+	onlyZword := cmd.mgr.Search("zword")
+	onlyHidden := formatEntryListFor(onlyZword, cmd.mgr, darwinIntel, false)
+	if !strings.Contains(onlyHidden, "No tools available on darwin/amd64") || !strings.Contains(onlyHidden, "zword") {
+		t.Fatalf("search matching only unsupported tools should explain why:\n%s", onlyHidden)
+	}
+
+	darwinARM := crtm.Target{GOOS: "darwin", GOARCH: "arm64"}
+	if armOut := formatEntryListFor(onlyZword, cmd.mgr, darwinARM, false); !strings.Contains(armOut, "zword") || strings.Contains(armOut, "unsupported") {
+		t.Fatalf("zword should be shown as supported on %s:\n%s", darwinARM, armOut)
+	}
+
+	windowsAMD := crtm.Target{GOOS: "windows", GOARCH: "amd64"}
+	winOut := formatEntryListFor(entries, cmd.mgr, windowsAMD, false)
+	if strings.Contains(winOut, "opengrep") || strings.Contains(winOut, "checksec") {
+		t.Fatalf("linux/macos-only tools should be hidden on %s:\n%s", windowsAMD, winOut)
+	}
+	if !strings.Contains(winOut, "zword") || !strings.Contains(winOut, "radare2") {
+		t.Fatalf("windows tools missing on %s:\n%s", windowsAMD, winOut)
+	}
+
+	zwordEntry, ok := cmd.mgr.Catalog().Find("zword")
+	if !ok {
+		t.Fatal("zword missing from catalog")
+	}
+	info := crtm.ToolInfo{ToolEntry: zwordEntry}
+	if got := formatToolInfoFor(info, darwinIntel); !strings.Contains(got, "Platform:  unsupported on darwin/amd64 (available: darwin/arm64") {
+		t.Fatalf("info missing unsupported platform details:\n%s", got)
+	}
+	if got := formatToolInfoFor(info, darwinARM); !strings.Contains(got, "Platform:  supported (darwin/arm64)") {
+		t.Fatalf("info missing supported platform line:\n%s", got)
+	}
+
+	if got := run(t, cmd, "list", "--all"); !strings.Contains(got, "radare2") {
+		t.Fatalf("arsenal list --all should show catalog entries:\n%s", got)
+	}
+	runErr(t, cmd, "list", "--unknown")
+	runErr(t, cmd, "search", "--all")
+}
+
 // --- E2E tests (real network) ---
 
 func skipNetwork(t *testing.T) {

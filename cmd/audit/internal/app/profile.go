@@ -21,6 +21,7 @@ import (
 	"github.com/chainreactors/cyber/core/proc"
 	loopext "github.com/chainreactors/cyber/exts/agent"
 	arsenalext "github.com/chainreactors/cyber/exts/arsenal"
+	mcpext "github.com/chainreactors/cyber/exts/mcp"
 	nodeext "github.com/chainreactors/cyber/exts/node"
 	okfext "github.com/chainreactors/cyber/exts/okf"
 	protonext "github.com/chainreactors/cyber/exts/proton"
@@ -35,6 +36,7 @@ import (
 	harness "github.com/chainreactors/cyber/pkg/harness"
 	nodepkg "github.com/chainreactors/cyber/pkg/node"
 	"github.com/chainreactors/cyber/pkg/profile"
+	mcptools "github.com/chainreactors/cyber/tools/mcp"
 )
 
 type auditProfile struct {
@@ -48,7 +50,7 @@ type auditProfile struct {
 	namespaces *namespaces.Registry
 }
 
-func newAuditProfile(request profile.Request, workDir string, bashTimeout int, report *runReport, manager *crtm.Manager, tools []toolchain.Status) (*auditProfile, error) {
+func newAuditProfile(request profile.Request, workDir string, bashTimeout int, report *runReport, manager *crtm.Manager, tools []toolchain.Status, mcpServers map[string]mcptools.Config) (*auditProfile, error) {
 	if request.Option == nil {
 		return nil, fmt.Errorf("audit profile requires options")
 	}
@@ -111,10 +113,13 @@ func newAuditProfile(request profile.Request, workDir string, bashTimeout int, r
 		extension.Func{LoadFunc: func(scope *extension.Scope) error { return extension.Add(scope, reportCommand(reportDir)) }},
 		protonext.New(protonext.Config{Directory: workDir, ExcludePaths: []string{filepath.Join(workDir, ".cyber"), filepath.Join(workDir, ".git")}}),
 		auditext.New(auditext.Config{Workspace: workDir, ReportDir: reportDir, ToolSummary: summary.String(), SearchExclusions: exclusions}),
-		loop, subagentext.New(), nodeext.New(),
 	)
-	values = append(values, ptyext.New())
+	if len(mcpServers) > 0 {
+		values = append(values, mcpext.New(mcpServers))
+	}
 	values = append(values,
+		loop, subagentext.New(), nodeext.New(),
+		ptyext.New(),
 		sessionext.New(sessionConfig), subagentext.NewTools(),
 	)
 	values = append(values, sessionext.NewProtocol())

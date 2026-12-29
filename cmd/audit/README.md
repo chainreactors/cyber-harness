@@ -64,6 +64,7 @@ then remove those replacements before publishing.
 cyber-audit init
 cyber-audit --workdir /path/to/repository
 cyber-audit --workdir /path/to/repository -p "Audit authentication and tenant isolation"
+cyber-audit --workdir /path/to/sample --mcp-config mcp.json -p "Decompile and audit the binary"
 cyber-audit --workdir /path/to/repository --task-file audit-task.txt
 cyber-audit --workdir /path/to/repository --resume /path/to/report/session.jsonl
 cyber-audit tools install
@@ -111,15 +112,16 @@ Windows uses the harness shell (Git Bash recommended; cmd fallback is available)
 
 ## Tools
 
-| Capability | Tool | Pinned installation |
+| Capability | Tool | Provisioning |
 | --- | --- | --- |
-| Text search, filtering, navigation hints | ripgrep (`rg`) | 15.2.0 |
-| Structural patterns | `ast-grep` | 0.45.3 |
-| Dependency advisories | `osv-scanner` | 2.6.0 |
-| Content leaks | built-in `proton` | harness dependency and keys rules |
-| Binary inspection and disassembly | `radare2` | 6.2.2; Windows amd64 |
-| Executable capabilities | `capa` | 9.4.0; Windows/Linux amd64 |
-| Static, stack and decoded strings | `floss` | 3.1.1; Windows/Linux amd64 |
+| Text search, filtering, navigation hints | ripgrep (`rg`) | Required (`15.2.0`, all 6 platforms) |
+| Structural patterns | `ast-grep` | Required (`0.45.3`, all 6 platforms) |
+| Dependency advisories | `osv-scanner` | Required (`2.6.0`, all 6 platforms) |
+| Content leaks | built-in `proton` | Built-in (`keys` rules, current files) |
+| Git history secrets, repo profiling, JSON, IaC, CI, taint | `gitleaks`, `scc`, `jq`, `trivy`, `zizmor`, `opengrep` | Optional via `arsenal install` (`category: audit`) |
+| Android APK/DEX zero-JVM decompilation & recon | `ddc`, `apkscope` | Optional via `arsenal install` (all 6 platforms) |
+| Binary decompilation, inspection, capabilities, strings, YARA, WASM, mitigations | `zword`, `radare2`, `capa`, `floss`, `yara-x`, `wasm-tools`, `checksec` | Optional via `arsenal install` (`category: reverse`) |
+| External decompilers & RE platforms (IDA/Ghidra/BN/REA/JADX) | `--mcp-config mcp.json` | Optional via `exts/mcp` (exposes MCP servers as bash commands) |
 
 Preflight and the session share one Arsenal manager and installation state.
 Before provider startup, audit checks shared `arsenal/bin` and PATH, verifies
@@ -134,9 +136,12 @@ Tool maintenance does not require a valid model provider/profile. Global options
 may precede `doctor` or `tools install`; `doctor --json` reports tool statuses and
 an `is_error` flag, with a nonzero exit status if required tools are unavailable.
 
-The three required source tools support all six platforms. Reverse tools are
-optional and can be installed from Arsenal on the platforms listed above.
-Bundled builds prepare source tools from embedded resources; smaller builds need GitHub access when a
+The three required source tools support all six platforms. Optional source and
+reverse tools remain outside the default bundle and are installed on demand from
+Arsenal (`arsenal search audit` / `arsenal search reverse`, which show only
+tools supported on the current host by default; pass `--all` to view all
+entries).
+Bundled builds prepare required source tools from embedded resources; smaller builds need GitHub access when a
 required tool is missing. Bundle-managed installations follow application
 versions, while user upgrades and edits are preserved. `doctor` remains read-only,
 even in bundled builds. SCA needs OSV connectivity or an explicitly provisioned
@@ -152,19 +157,25 @@ adds no duplicate search/scan wrappers.
 ## Binary analysis
 
 Point `--workdir` at a directory containing the sample and describe the target
-with `-p`. Call the available tools directly through bash:
+with `-p`. Call installed tools or `--mcp-config` decompilers directly through
+bash:
 
 ```sh
+zword find-function sample.exe main --store <output>/zword
+zword decompile sample.exe main --text --store <output>/zword
 radare2 -N -q -c ij sample.exe
 radare2 -N -q -c 'aaa;aflj' sample.exe
 radare2 -N -q -c 'aaa;s entry0;pdfj' sample.exe
 capa -q -j sample.exe
 floss -q -j sample.exe
+ddc --help            # zero-JVM Rust Android APK/DEX decompiler
+apkscope --help       # zero-JVM Rust Android APK recon & typed Java
 ```
 
-Each tool is a single executable; capa includes its rules. This first stage adds
-static inspection and disassembly, capability evidence and string extraction.
-It does not include r2ghidra, Java/Android/.NET decompilation or firmware unpacking.
+Each Arsenal tool is a single self-contained executable; capa includes its rules.
+For native pseudocode decompilation (IDA Pro, Ghidra, Binary Ninja, Hopper/REA)
+or external Android/Java MCP servers, pass `--mcp-config mcp.json` (same JSON
+server map documented in [docs/mcp.md](../../docs/mcp.md)).
 Host platform support does not imply support for every target format or CPU.
 Record unsupported analysis and warnings in coverage; capability matches and
 strings alone do not prove a vulnerability. Do not execute a sample by default.

@@ -33,9 +33,9 @@ Output shows `*` and version for installed tools:
 ## Quick reference
 
 ```bash
-arsenal list                                        # all tools + install status + version
-arsenal search port scanner                         # find tools by keyword/tag
-arsenal info nuclei                                 # detail + docs URL + hint + latest version
+arsenal list [--all]                                # tools for this platform (+ --all for other platforms)
+arsenal search [--all] port scanner                 # find tools by keyword/tag
+arsenal info nuclei                                 # detail + platform support + docs URL + hint + latest version
 arsenal install httpx                               # install latest (idempotent)
 arsenal install dnsx --version 1.2.3                # install pinned version
 arsenal update nuclei                               # re-download latest version
