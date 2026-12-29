@@ -72,7 +72,7 @@ func TestAuditWorkflowSurvivesProjectSkillCollision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile, err := newAuditProfile(profile.Request{Option: &option, ProviderMode: provider.StartupRequired, Logger: telemetry.NopLogger(), Session: &agentsession.Config{PrimarySessionID: "main", Loop: agent.StandardLoop{}}}, workspace, 10, report, testManager(t, option.DataDir).Manager, report.Tools)
+	profile, err := newAuditProfile(profile.Request{Option: &option, ProviderMode: provider.StartupRequired, Logger: telemetry.NopLogger(), Session: &agentsession.Config{PrimarySessionID: "main", Loop: agent.StandardLoop{}}}, workspace, 10, report, testManager(t, option.DataDir).Manager, report.Tools, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestAuditNodeProfileUsesTaskResponseWithoutLocalReport(t *testing.T) {
 	}))
 	defer server.Close()
 	option := testOption(t, server.URL)
-	p, err := newAuditProfile(profile.Request{Option: &option, ProviderMode: provider.StartupRequired, Logger: telemetry.NopLogger(), Session: &agentsession.Config{PrimarySessionID: "main", Loop: agent.StandardLoop{}}}, workspace, 10, nil, testManager(t, option.DataDir).Manager, nil)
+	p, err := newAuditProfile(profile.Request{Option: &option, ProviderMode: provider.StartupRequired, Logger: telemetry.NopLogger(), Session: &agentsession.Config{PrimarySessionID: "main", Loop: agent.StandardLoop{}}}, workspace, 10, nil, testManager(t, option.DataDir).Manager, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

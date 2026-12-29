@@ -24,6 +24,7 @@ import (
 	"github.com/chainreactors/cyber/pkg/console"
 	"github.com/chainreactors/cyber/pkg/node"
 	profilepkg "github.com/chainreactors/cyber/pkg/profile"
+	mcptools "github.com/chainreactors/cyber/tools/mcp"
 	flags "github.com/jessevdk/go-flags"
 )
 
@@ -43,6 +44,7 @@ type options struct {
 	CaptureFrames  bool     `long:"capture-provider-frames" description:"Emit exact provider frames as sensitive events"`
 
 	ConfigFile  string `short:"c" long:"config" description:"Path to cyber.yaml"`
+	MCPConfig   string `long:"mcp-config" description:"Path to MCP JSON server map (e.g. IDA/Ghidra/REA/JADX MCP)"`
 	DataDir     string `long:"data-dir" description:"Data directory"`
 	WorkDir     string `long:"workdir" description:"Workspace exposed to file and bash tools"`
 	BashTimeout int    `long:"bash-timeout" description:"Default bash timeout in seconds" default:"600"`
@@ -146,6 +148,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, ensure fu
 	if parsed.BashTimeout <= 0 {
 		return fmt.Errorf("--bash-timeout must be positive")
 	}
+	mcpServers, err := loadMCPConfig(parsed.MCPConfig)
+	if err != nil {
+		return err
+	}
 	manager, err := toolchain.New(option.DataDir)
 	if err != nil {
 		return err
@@ -157,7 +163,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, ensure fu
 	logger := telemetry.GlobalLogger(telemetry.LogConfig{Debug: option.Debug, Quiet: option.Quiet, Output: stderr, Color: !option.NoColor})
 	if transport == cfg.AgentTransportWeb {
 		build := func(request profilepkg.Request) (profilepkg.Profile, error) {
-			return newAuditProfile(request, workDir, parsed.BashTimeout, nil, manager.Manager, statuses)
+			return newAuditProfile(request, workDir, parsed.BashTimeout, nil, manager.Manager, statuses, mcpServers)
 		}
 		return node.RunWebSocketWithCapabilities(ctx, build, &option, logger, "audit")
 	}
@@ -166,7 +172,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, ensure fu
 		return err
 	}
 	fmt.Fprintf(stderr, "Audit report: %s\n", report.Directory)
-	profile, err := newAuditProfile(profilepkg.Request{Option: &option, ProviderMode: provider.StartupRequired, Logger: logger, Session: &agentsession.Config{PrimarySessionID: "main", Loop: agent.StandardLoop{}}}, workDir, parsed.BashTimeout, report, manager.Manager, report.Tools)
+	profile, err := newAuditProfile(profilepkg.Request{Option: &option, ProviderMode: provider.StartupRequired, Logger: logger, Session: &agentsession.Config{PrimarySessionID: "main", Loop: agent.StandardLoop{}}}, workDir, parsed.BashTimeout, report, manager.Manager, report.Tools, mcpServers)
 	if err != nil {
 		return report.finish(ctx, err)
 	}
@@ -233,6 +239,22 @@ func parseOptions(args []string, helpOutput io.Writer) (options, cfg.Option, err
 	}
 	cfg.CaptureExplicitFlags(&option, parser)
 	return parsed, option, nil
+}
+
+func loadMCPConfig(path string) (map[string]mcptools.Config, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read --mcp-config: %w", err)
+	}
+	servers, err := mcptools.Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse --mcp-config: %w", err)
+	}
+	return servers, nil
 }
 
 // No scanner fallback: explicit task -> one-shot; otherwise use the local REPL.

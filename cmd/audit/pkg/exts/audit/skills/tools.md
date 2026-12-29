@@ -82,44 +82,78 @@ and path; inspect all events to preserve multiple occurrences. The assigned
 report directory and .git are excluded when applicable. No full Git-history scan or Gitleaks
 parity is implied. Redact secret values in written findings and verify context.
 
-## Binary inspection
+## Optional source-audit tools (Arsenal)
 
-The catalog also contains optional reverse plugins. They are not prepared at
-audit startup. Search and install one only after identifying a matching target:
+`arsenal search audit` lists optional single-binary source-audit tools
+supported on the current host (pass `--all` to inspect other platforms). They
+are not required at startup; install only what matches the repository:
+
+- `scc`: repository language, LOC and complexity profile
+- `jq`: filter large JSON/JSONL tool outputs cleanly
+- `gitleaks`: Git history secret scanning beyond `proton` current-tree checks
+- `trivy`: offline IaC/Dockerfile/Kubernetes/Terraform misconfigurations
+- `zizmor`: GitHub Actions CI supply-chain checks
+- `opengrep`: optional pattern/taint rule helper (Linux/macOS)
 
 ```sh
-arsenal search reverse
-arsenal install goresym       # Go binaries
-arsenal install redress       # Go binaries; check its AGPL-3.0 license
-arsenal install rizin         # Windows amd64 alternative to radare2
-arsenal install upx           # UPX unpacking on Windows amd64
-arsenal install 7zz           # archive extraction on Windows amd64
+scc --format json --exclude-dir .git,.cyber . > <output>/scc.json
+gitleaks git --report-format json --report-path <output>/gitleaks.json .
+trivy config --skip-check-update --skip-version-check --format json --output <output>/trivy.json .
+zizmor --offline --format json .github/workflows > <output>/zizmor.json
 ```
+
+## Binary inspection
+
+`arsenal search reverse` lists only reverse tools supported on the current host.
+Install only what matches the target format; do not install overlapping tools
+unless the primary one cannot handle the target:
+
+- Native decompilation & xrefs: prefer `zword` (pass `--store <output>/zword`
+  after the subcommand so its cache stays out of the target repo); use `radare2`
+  or `rizin` for low-level disassembly when needed.
+- Capabilities, strings, rules & mitigations: `capa`, `floss`, `yara-x`
+  (installed from upstream `yr`, invoked as `yara-x`), `checksec`.
+- Android APK/DEX (zero-JVM): `ddc` (decompilation & progressive queries) or
+  `apkscope` (security recon, URL/secret search & APK diff).
+- Specialized formats: `wasm-tools` (WebAssembly), `goresym` / `redress` (Go
+  binaries; check `redress` AGPL-3.0 license), `upx` (UPX unpacking), `7zz`.
 
 After installation, verify the command and preserve its version output in the
 evidence. These tools are optional and are not part of the required-tool preflight.
 
-Use only the tools listed in the current Tool versions for commands that are
-already installed. The optional reverse plugins above are not guaranteed to be
-available until the model installs them. Invoke executable names directly.
+Use only tools confirmed available on this host (installed via `arsenal`,
+present in `Tool versions`, or mounted via `--mcp-config`). Invoke executable
+names directly:
 
 ```sh
+zword find-function sample.bin main --store <output>/zword
+zword callers sample.bin main --store <output>/zword
+zword decompile sample.bin main --text --store <output>/zword > <output>/main.c
 radare2 -N -q -c ij sample.exe > <output>/binary-info.json
 radare2 -N -q -c 'aaa;aflj' sample.exe > <output>/functions.json
 radare2 -N -q -c 'aaa;s entry0;pdfj' sample.exe > <output>/entry-disassembly.json
 capa -q -j sample.exe > <output>/capa.json
 floss -q -j sample.exe > <output>/floss.json
+ddc --help                    # progressive manifest/string/xref/decompile queries on APK/DEX
+apkscope --help               # APK security overview, URL/secret search and decompilation
+yara-x scan --output-format json rules.yar sample.bin > <output>/yara.json
+checksec file sample.bin --output json > <output>/checksec.json
+wasm-tools print module.wasm > <output>/module.wat
 ```
 
+When `--mcp-config` mounts external reverse-engineering MCP servers (such as
+IDA Pro MCP, GhidraMCP, Binary Ninja MCP, REA or JADX MCP), each server alias
+appears in Commands available through bash: discover its tools with
+`<alias> --list` and `<alias> <tool> --help`.
+
 Capture stderr and exit status too. radare2 uses `-v` for its version; `-N`
-disables user startup scripts. Select addresses from the function list for
-focused disassembly. The standalone build has no r2ghidra decompiler. capa
-includes its rules; matches describe capabilities, not confirmed vulnerabilities.
-FLOSS decoding coverage depends on target format/architecture; static strings
-alone do not establish code behavior. Preserve incomplete-analysis warnings.
-Do not execute samples unless the task explicitly authorizes it. Record file
-hashes, addresses/offsets, relevant instructions and unresolved analysis. These
-tools do not provide Java/Android/.NET decompilation or firmware unpacking.
+disables user startup scripts. capa includes its rules; matches describe
+capabilities, not confirmed vulnerabilities. FLOSS decoding coverage depends on
+target format/architecture; static strings alone do not establish code behavior.
+Preserve incomplete-analysis warnings. Do not execute samples unless the task
+explicitly authorizes it. Record file hashes, addresses/offsets, relevant
+instructions and unresolved analysis. Record unsupported formats or missing
+host tools explicitly in coverage.
 
 ## Git and tools
 
