@@ -16,7 +16,7 @@ var environmentPaths = map[string]string{
 	"CYBER_API_KEY": "llm.api_key", "LLM_API_KEY": "llm.api_key", "OPENAI_API_KEY": "llm.api_key", "ANTHROPIC_API_KEY": "llm.api_key",
 	"CYBER_LLM_PROXY": "llm.proxy", "CYBER_DATA_DIR": "misc.data_dir",
 	"CYBER_CYBERHUB_URL": "cyberhub.url", "CYBER_CYBERHUB_KEY": "cyberhub.key", "CYBER_CYBERHUB_MODE": "cyberhub.mode", "CYBER_PROXY": "cyberhub.proxy",
-	"HUNTER_API_KEY": "recon.hunter_api_key", "RECON_PROXY": "recon.proxy", "TAVILY_API_KEY": "recon.tavily_key",
+	"HUNTER_API_KEY": "recon.hunter_api_key", "RECON_PROXY": "recon.proxy", "TAVILY_API_KEY": "recon.tavily_key", "KEENABLE_API_KEY": "search.keenable_key",
 }
 
 func sourceLookup(option *Option, lookup envLookup) envLookup {

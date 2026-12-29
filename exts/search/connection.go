@@ -70,7 +70,20 @@ func testConnection(ctx context.Context, in, stored *types.DistributeConfig) []*
 	if api.Key != "" {
 		keys = api.Key
 	}
-	return []*types.ConnectionCheck{cfg.Check("tavily", func() (string, error) {
+	var checks []*types.ConnectionCheck
+	keenableKey := strings.TrimSpace(fallbackString(incoming[ConfigKey].GetFields()["keenable_key"].GetStringValue(), current[ConfigKey].GetFields()["keenable_key"].GetStringValue()))
+	// A Tavily gateway address turns Keenable off, so it is not checked then.
+	if keenableKey != "" && api.BaseURL == "" {
+		checks = append(checks, cfg.Check("keenable", func() (string, error) {
+			probeCtx, cancel := context.WithTimeout(ctx, connectionTimeout)
+			defer cancel()
+			return searchtools.ProbeKeenable(probeCtx, keenableKey, "")
+		}))
+		if keys == "" && !found && decodeErr == nil {
+			return checks
+		}
+	}
+	return append(checks, cfg.Check("tavily", func() (string, error) {
 		if decodeErr != nil {
 			return "", decodeErr
 		}
@@ -81,7 +94,7 @@ func testConnection(ctx context.Context, in, stored *types.DistributeConfig) []*
 		probeCtx, cancel := context.WithTimeout(ctx, connectionTimeout)
 		defer cancel()
 		return searchtools.ProbeTavily(probeCtx, key, api.BaseURL, "")
-	})}
+	}))
 }
 
 func fallbackString(in, stored string) string {

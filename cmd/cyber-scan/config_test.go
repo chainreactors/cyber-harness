@@ -117,7 +117,7 @@ func TestApplicationConfigFromOptionCarriesWideSettings(t *testing.T) {
 			},
 			passiveconfig.ConfigKey: {"hunter_api_key": "hk", "proxy": "http://recon-proxy"},
 			"gateway":               {"fofa": map[string]any{"key": "fofa"}},
-			searchext.ConfigKey:     {"tavily_keys": "tv-1,tv-2"},
+			searchext.ConfigKey:     {"keenable_key": "kn", "tavily_keys": "tv-1,tv-2"},
 		},
 		AgentOptions:      cfg.AgentOptions{Tools: []string{"search", "browser"}},
 		PlaywrightSession: "browser-1",
@@ -137,7 +137,7 @@ func TestApplicationConfigFromOptionCarriesWideSettings(t *testing.T) {
 	if config.Recon.HunterAPIKey != "hk" || config.Recon.Proxy != "http://recon-proxy" {
 		t.Fatalf("recon config = %+v", config.Scanner)
 	}
-	if config.TavilyKeys != "tv-1,tv-2" || len(config.OptionalTools) != 2 {
+	if config.KeenableKey != "kn" || config.TavilyKeys != "tv-1,tv-2" || len(config.OptionalTools) != 2 {
 		t.Fatalf("application config = %+v", config)
 	}
 	if config.MitmCapture == nil || *config.MitmCapture || config.PlaywrightSession != "browser-1" || config.TrafficStorage != option.TrafficOptions {

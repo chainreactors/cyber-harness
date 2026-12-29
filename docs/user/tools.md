@@ -86,9 +86,9 @@ Arsenal 管理外部安全工具，并将安装目录加入子进程 PATH。安�
 
 ## 搜索与资源
 
-`web_search` 获取网络搜索结果，`fetch` 读取 URL 内容。搜索优先使用支持该能力的 Provider，必要时使用已配置的 Tavily；没有可用后端时会失败。搜索结果提供线索，具体判断仍需读取和核实来源。
+`web_search` 获取网络搜索结果，`fetch` 读取 URL 内容。搜索优先使用支持该能力的 Provider，必要时使用已配置的 Keenable（`KEENABLE_API_KEY` 或 `search.keenable_key`），失败或未配置时使用 Tavily；没有可用后端时会失败。显式配置 `gateway.tavily.base_url` 时不使用 Keenable。搜索结果提供线索，具体判断仍需读取和核实来源。
 
-所有搜索后端统一通过已有的 Function calling 工具 `web_search` 暴露，参数均为 `query` 和可选的 `num`。DeepSeek、OpenAI、Anthropic、Tavily 和 DuckDuckGo 的选择及失败后备由搜索扩展和工具内部处理，用户与模型无需切换工具名，也不会额外注册 `deepseek_search` 或 `deepseek_web_search`。
+所有搜索后端统一通过已有的 Function calling 工具 `web_search` 暴露，参数均为 `query` 和可选的 `num`。DeepSeek、OpenAI、Anthropic、Keenable、Tavily 和 DuckDuckGo 的选择及失败后备由搜索扩展和工具内部处理，用户与模型无需切换工具名，也不会额外注册 `deepseek_search` 或 `deepseek_web_search`。
 
 搜索后端由 `exts/search` 扩展负责，包括独立的 HTTP 客户端、请求、响应解析和资源关闭；`agent/provider` 只提供已有模型配置，不再声明或执行搜索能力。DeepSeek 使用独立的 [Search API](https://api-docs.deepseek.com/zh-cn/guides/search)，返回标题、链接及每条结果的摘要。使用官方 `api.deepseek.com` 时，OpenAI 和 Anthropic 协议均会自动接入，复用当前 Profile 的 API key、代理和超时，不需要额外搜索配置，也不受聊天模型名称限制。自定义网关只有显式配置 `provider: deepseek` 才会使用这一接口，并要求网关提供对应的 `/v1/tools/search` 路由；仅使用 DeepSeek 模型名称不会启用。
 
