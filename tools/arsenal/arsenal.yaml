@@ -1,5 +1,4 @@
 # Arsenal tool catalog: sources, default bundle versions and supported platforms.
-# Verified against upstream releases on 2026-09-24.
 # Empty platform entries use asset_pattern; omitted platforms are unsupported.
 
 - name: radare2
@@ -16,6 +15,27 @@
   platforms:
     windows/amd64: {}
 
+- name: zword
+  version: 0.2.7
+  repo: sai2fast/zword
+  asset_pattern: 'zword-v{version}-{arch}-{os}.tar.gz'
+  description: Fast Rust native/bytecode reverse-engineering engine and C pseudocode decompiler built for AI agents
+  category: reverse
+  tags: [reverse, binary, decompiler, disassembly, elf, pe, macho, firmware]
+  docs_url: https://github.com/sai2fast/zword
+  hint: 'Pass --store <report-dir>/raw/zword after the subcommand so analysis cache stays outside the target repo, e.g. zword decompile <bin> <fn> --text --store <report-dir>/raw/zword.'
+  platforms:
+    darwin/arm64:
+      asset: 'zword-v{version}-aarch64-apple-darwin.tar.gz'
+    linux/amd64:
+      asset: 'zword-v{version}-x86_64-unknown-linux-gnu.tar.gz'
+    linux/arm64:
+      asset: 'zword-v{version}-aarch64-unknown-linux-gnu.tar.gz'
+    windows/amd64:
+      asset: 'zword-v{version}-x86_64-pc-windows-msvc.zip'
+    windows/arm64:
+      asset: 'zword-v{version}-aarch64-pc-windows-msvc.zip'
+
 - name: capa
   version: 9.4.0
   repo: mandiant/capa
@@ -26,13 +46,19 @@
   docs_url: https://github.com/mandiant/capa
   hint: 'Run capa -j sample.exe. Rules and runtime are included; a capability match is not a vulnerability verdict.'
   platforms:
-    windows/amd64:
-      asset: 'capa-v{version}-windows.zip'
+    darwin/amd64:
+      asset: 'capa-v{version}-macos.zip'
+    darwin/arm64:
+      asset: 'capa-v{version}-macos-arm64.zip'
     linux/amd64:
       asset: 'capa-v{version}-linux.zip'
+    linux/arm64:
+      asset: 'capa-v{version}-linux-arm64.zip'
+    windows/amd64:
+      asset: 'capa-v{version}-windows.zip'
 
 - name: floss
-  version: 3.1.1
+  version: 3.2.0
   repo: mandiant/flare-floss
   asset_pattern: 'floss-v{version}-{os}.zip'
   description: Extract static, stack and decoded strings from executables
@@ -41,10 +67,12 @@
   docs_url: https://github.com/mandiant/flare-floss
   hint: 'Run floss -j sample.exe. Decoding depends on the file format and architecture; preserve warnings and unsupported analysis in coverage.'
   platforms:
-    windows/amd64:
-      asset: 'floss-v{version}-windows.zip'
+    darwin/arm64:
+      asset: 'floss-v{version}-macos.zip'
     linux/amd64:
       asset: 'floss-v{version}-linux.zip'
+    windows/amd64:
+      asset: 'floss-v{version}-windows.zip'
 
 # Optional reverse-analysis binaries. They remain outside audit's default bundle
 # and are installed explicitly with `arsenal install <name>`.
@@ -66,7 +94,7 @@
   version: 3.4.1
   repo: mandiant/GoReSym
   asset_pattern: 'GoReSym-{os}.zip'
-  executable: GoReSym.exe
+  executable: GoReSym
   description: Recover Go symbols, types and metadata from compiled binaries
   tags: [reverse, binary, go, symbols]
   category: reverse
@@ -84,7 +112,6 @@
   version: 1.2.87
   repo: goretk/redress
   asset_pattern: 'redress-v{version}-{os}.zip'
-  executable: redress.exe
   description: Recover Go binary symbols and runtime metadata
   tags: [reverse, binary, go, symbols]
   category: reverse
@@ -126,6 +153,119 @@
   platforms:
     windows/amd64:
       asset: '7z2603-x64.exe'
+
+- name: ddc
+  version: 0.1.35
+  repo: ejfkdev/ddc
+  asset_pattern: 'ddc-v{version}-{arch}-{os}'
+  description: Zero-JVM Rust Android DEX-to-Java decompiler with progressive query commands and MCP
+  tags: [reverse, android, apk, dex, decompiler]
+  category: reverse
+  docs_url: https://github.com/ejfkdev/ddc
+  hint: 'Run ddc --help for progressive queries (manifest, strings, xrefs, method/class decompilation) on APK/XAPK/APKS/DEX without a JVM.'
+  platforms:
+    darwin/amd64:
+      asset: 'ddc-v{version}-x86_64-apple-darwin'
+    darwin/arm64:
+      asset: 'ddc-v{version}-aarch64-apple-darwin'
+    linux/amd64:
+      asset: 'ddc-v{version}-x86_64-unknown-linux-musl'
+    linux/arm64:
+      asset: 'ddc-v{version}-aarch64-unknown-linux-musl'
+    windows/amd64:
+      asset: 'ddc-v{version}-x86_64-pc-windows-msvc.exe'
+    windows/arm64:
+      asset: 'ddc-v{version}-aarch64-pc-windows-msvc.exe'
+
+- name: apkscope
+  version: 0.14.0
+  repo: suffixing/apkscope
+  asset_pattern: 'apkscope_{os}_{arch}'
+  description: Zero-JVM Rust Android APK analyzer, typed Java decompiler, secret/URL recon and diff
+  tags: [reverse, android, apk, dex, decompiler, recon]
+  category: reverse
+  docs_url: https://github.com/suffixing/apkscope
+  hint: 'Run apkscope --help for APK overview, URL/secret search, typed Java decompilation and APK diffing without a JVM.'
+  platforms:
+    darwin/amd64:
+      asset: 'apkscope_macos_x86_64'
+    darwin/arm64:
+      asset: 'apkscope_macos_aarch64'
+    linux/amd64:
+      asset: 'apkscope_linux_musl_x86_64'
+    linux/arm64:
+      asset: 'apkscope_linux_musl_aarch64'
+    windows/amd64:
+      asset: 'apkscope_windows_x86_64.exe'
+    windows/arm64:
+      asset: 'apkscope_windows_aarch64.exe'
+
+- name: yara-x
+  version: 1.25.0
+  repo: VirusTotal/yara-x
+  asset_pattern: 'yara-x-v{version}-{arch}-{os}.tar.gz'
+  executable: yr
+  description: Rust YARA pattern matching engine for binary signatures, crypto constants and triage rules
+  tags: [reverse, binary, yara, signatures, triage]
+  category: reverse
+  docs_url: https://virustotal.github.io/yara-x/
+  hint: 'Invoked as `yara-x` (installed from upstream `yr` binary), e.g. `yara-x scan --output-format json rules.yar sample.bin`.'
+  platforms:
+    darwin/amd64:
+      asset: 'yara-x-v{version}-x86_64-apple-darwin.tar.gz'
+    darwin/arm64:
+      asset: 'yara-x-v{version}-aarch64-apple-darwin.tar.gz'
+    linux/amd64:
+      asset: 'yara-x-v{version}-x86_64-unknown-linux-gnu.tar.gz'
+    linux/arm64:
+      asset: 'yara-x-v{version}-aarch64-unknown-linux-gnu.tar.gz'
+    windows/amd64:
+      asset: 'yara-x-v{version}-x86_64-pc-windows-msvc.zip'
+    windows/arm64:
+      asset: 'yara-x-v{version}-aarch64-pc-windows-msvc.zip'
+
+- name: wasm-tools
+  version: 1.264.0
+  repo: bytecodealliance/wasm-tools
+  asset_pattern: 'wasm-tools-{version}-{arch}-{os}.tar.gz'
+  description: Standalone WebAssembly inspection, WAT disassembly, dump and validation toolkit
+  tags: [reverse, binary, wasm, webassembly, disassembly]
+  category: reverse
+  docs_url: https://github.com/bytecodealliance/wasm-tools
+  hint: 'Run `wasm-tools print module.wasm` for WAT disassembly or `wasm-tools dump module.wasm` for binary sections.'
+  platforms:
+    darwin/amd64:
+      asset: 'wasm-tools-{version}-x86_64-macos.tar.gz'
+    darwin/arm64:
+      asset: 'wasm-tools-{version}-aarch64-macos.tar.gz'
+    linux/amd64:
+      asset: 'wasm-tools-{version}-x86_64-musl.tar.gz'
+    linux/arm64:
+      asset: 'wasm-tools-{version}-aarch64-musl.tar.gz'
+    windows/amd64:
+      asset: 'wasm-tools-{version}-x86_64-windows.zip'
+    windows/arm64:
+      asset: 'wasm-tools-{version}-aarch64-windows.zip'
+
+- name: checksec
+  version: 3.2.0
+  repo: slimm609/checksec
+  asset_pattern: 'checksec_{version}_{os}_{arch}.tar.gz'
+  tag_pattern: '{version}'
+  description: Check binary hardening mitigations such as RELRO, stack canary, NX and PIE
+  tags: [reverse, binary, elf, hardening, mitigations]
+  category: reverse
+  docs_url: https://github.com/slimm609/checksec
+  hint: 'Run `checksec file target.bin --output json` for ELF/binary mitigation evidence (Linux/macOS).'
+  platforms:
+    darwin/amd64:
+      asset: 'checksec_{version}_darwin_amd64.tar.gz'
+    darwin/arm64:
+      asset: 'checksec_{version}_darwin_arm64.tar.gz'
+    linux/amd64:
+      asset: 'checksec_{version}_linux_amd64.tar.gz'
+    linux/arm64:
+      asset: 'checksec_{version}_linux_arm64.tar.gz'
 
 - name: gogo
   version: 2.15.0
@@ -596,3 +736,132 @@
       asset: osv-scanner_windows_amd64.exe
     windows/arm64:
       asset: osv-scanner_windows_arm64.exe
+
+- name: gitleaks
+  version: 8.30.1
+  repo: gitleaks/gitleaks
+  asset_pattern: 'gitleaks_{version}_{os}_{arch}.tar.gz'
+  description: Scan Git history and files for hardcoded secrets, tokens and credentials
+  tags: [audit, secrets, git, leaks]
+  category: audit
+  docs_url: https://github.com/gitleaks/gitleaks
+  hint: 'Run `gitleaks git --report-format json --report-path <out>/gitleaks.json .` to audit Git history beyond proton current-tree scans; redact secret values in findings.'
+  platforms:
+    darwin/amd64:
+      asset: 'gitleaks_{version}_darwin_x64.tar.gz'
+    darwin/arm64:
+      asset: 'gitleaks_{version}_darwin_arm64.tar.gz'
+    linux/amd64:
+      asset: 'gitleaks_{version}_linux_x64.tar.gz'
+    linux/arm64:
+      asset: 'gitleaks_{version}_linux_arm64.tar.gz'
+    windows/amd64:
+      asset: 'gitleaks_{version}_windows_x64.zip'
+    windows/arm64:
+      asset: 'gitleaks_{version}_windows_arm64.zip'
+
+- name: scc
+  version: 4.1.0
+  repo: boyter/scc
+  asset_pattern: 'scc_{os}_{arch}.tar.gz'
+  description: Fast repository language, line-count and complexity profiler
+  tags: [audit, metrics, scope, languages]
+  category: audit
+  docs_url: https://github.com/boyter/scc
+  hint: 'Run `scc --format json --exclude-dir .git,.cyber .` during initial scope profiling to summarize languages, file counts and code size.'
+  platforms:
+    darwin/amd64:
+      asset: 'scc_Darwin_x86_64.tar.gz'
+    darwin/arm64:
+      asset: 'scc_Darwin_arm64.tar.gz'
+    linux/amd64:
+      asset: 'scc_Linux_x86_64.tar.gz'
+    linux/arm64:
+      asset: 'scc_Linux_arm64.tar.gz'
+    windows/amd64:
+      asset: 'scc_Windows_x86_64.zip'
+    windows/arm64:
+      asset: 'scc_Windows_arm64.zip'
+
+- name: jq
+  version: 1.8.2
+  repo: jqlang/jq
+  asset_pattern: 'jq-{os}-{arch}'
+  tag_pattern: 'jq-{version}'
+  description: Lightweight command-line JSON processor for filtering tool outputs and evidence
+  tags: [audit, reverse, json, utility]
+  category: audit
+  docs_url: https://jqlang.org/manual/
+  hint: 'Filter large JSON/JSONL tool outputs (rg, ast-grep, osv-scanner, radare2, capa, floss) instead of dumping raw files into context.'
+  platforms:
+    darwin/amd64:
+      asset: 'jq-macos-amd64'
+    darwin/arm64:
+      asset: 'jq-macos-arm64'
+    linux/amd64:
+      asset: 'jq-linux-amd64'
+    linux/arm64:
+      asset: 'jq-linux-arm64'
+    windows/amd64:
+      asset: 'jq-win64.exe'
+
+- name: trivy
+  version: 0.77.0
+  repo: aquasecurity/trivy
+  asset_pattern: 'trivy_{version}_{os}-{arch}.tar.gz'
+  description: Offline-capable IaC, Dockerfile, Kubernetes and Terraform misconfiguration scanner
+  tags: [audit, iac, docker, kubernetes, terraform, misconfig]
+  category: audit
+  docs_url: https://trivy.dev/docs/
+  hint: 'Use `trivy config --skip-check-update --skip-version-check --format json --output <out>/trivy.json .` for offline IaC/container misconfiguration checks.'
+  platforms:
+    darwin/amd64:
+      asset: 'trivy_{version}_macOS-64bit.tar.gz'
+    darwin/arm64:
+      asset: 'trivy_{version}_macOS-ARM64.tar.gz'
+    linux/amd64:
+      asset: 'trivy_{version}_Linux-64bit.tar.gz'
+    linux/arm64:
+      asset: 'trivy_{version}_Linux-ARM64.tar.gz'
+    windows/amd64:
+      asset: 'trivy_{version}_windows-64bit.zip'
+
+- name: zizmor
+  version: 1.33.1
+  repo: zizmorcore/zizmor
+  asset_pattern: 'zizmor-{arch}-{os}.tar.gz'
+  description: Static security analyzer for GitHub Actions workflows and CI supply-chain risks
+  tags: [audit, ci, github-actions, supply-chain]
+  category: audit
+  docs_url: https://docs.zizmor.sh/
+  hint: 'Run `zizmor --offline --format json .github/workflows` when auditing repositories with GitHub Actions.'
+  platforms:
+    darwin/amd64:
+      asset: 'zizmor-x86_64-apple-darwin.tar.gz'
+    darwin/arm64:
+      asset: 'zizmor-aarch64-apple-darwin.tar.gz'
+    linux/amd64:
+      asset: 'zizmor-x86_64-unknown-linux-gnu.tar.gz'
+    linux/arm64:
+      asset: 'zizmor-aarch64-unknown-linux-gnu.tar.gz'
+    windows/amd64:
+      asset: 'zizmor-x86_64-pc-windows-msvc.zip'
+
+- name: opengrep
+  version: 2.2.0
+  repo: opengrep/opengrep
+  asset_pattern: 'opengrep_{os}_{arch}'
+  description: Open-source Semgrep CE fork supporting multi-language pattern and taint rules
+  tags: [audit, sast, taint, rules]
+  category: audit
+  docs_url: https://github.com/opengrep/opengrep
+  hint: 'Optional helper for targeted pattern/taint queries on Linux/macOS (upstream Windows archive bundles companion DLLs and is omitted). Treat matches as leads, not confirmed findings.'
+  platforms:
+    darwin/amd64:
+      asset: 'opengrep_osx_x86'
+    darwin/arm64:
+      asset: 'opengrep_osx_arm64'
+    linux/amd64:
+      asset: 'opengrep_linux_x86'
+    linux/arm64:
+      asset: 'opengrep_linux_aarch64'
